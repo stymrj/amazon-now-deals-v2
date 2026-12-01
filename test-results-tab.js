@@ -330,6 +330,16 @@ function renderCards(products) {
   filterState.tab = 'all';
   filterSettings.priceBand = 'under50';
   check('out-of-stock results remain excluded by the stock setting', matches() === '');
+  filterState.products = new Map();
+  const ingest = new Function('S', 'store', 'allowed', 'unitOf', src.slice(filterStart, filterEnd)
+    + grabFn('ingest') + '\nreturn ingest;')(filterState, { ...filterSettings, hist: {}, prices: {} }, () => true, unitOf);
+  const shared = { ...compareDeals[0], title: 'Toor dal 500 g', price: 49, cat: 'Staples › Dal' };
+  check('duplicate products count once but remain visible under a second scanned category',
+    ingest([shared]) === 1 && ingest([{ ...shared, cat: 'Featured › Pantry' }]) === 0 && filterState.products.size === 1
+    && (filterState.cat = 'Featured', matches() === 'a')
+    && refinementUI().includes('aria-label="Category"'));
+  filterState.cat = '';
+  filterState.products = new Map(compareDeals.map(p => [p.id, p]));
   filterSettings.stockOnly = false;
   check('under ₹50 includes fractional prices below the boundary', matches() === 'e');
 

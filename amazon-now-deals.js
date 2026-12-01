@@ -374,6 +374,7 @@
   };
   const UNIT_LABELS = { kg: 'Per kg', L: 'Per litre', pc: 'Per piece' };
   const categoryOf = p => p.cat.split(' › ')[0];
+  const categoriesOf = p => p.categories || [categoryOf(p)];
   const PRESETS = {
     big: ['Save ₹100+', p => p.save >= 100],
     drops: ['Price drops', p => !!p.was],
@@ -429,7 +430,7 @@
       if (prices.length && !prices.some(([, lo, hi]) => p.price >= lo && p.price < hi)) return;
       if (S.unitBase && p.unit?.base !== S.unitBase) return;
       if (S.brand && p.brand !== S.brand) return;
-      if (categories.length && !categories.includes(categoryOf(p))) return;
+      if (categories.length && !categoriesOf(p).some(c => categories.includes(c))) return;
       if ((S.favOnly || S.tab === 'saved') && !fav.has(p.id)) return;
       if (S.newOnly && !p.isNew && !p.was) return;
       if (S.preset && !PRESETS[S.preset][1](p)) return;
@@ -810,7 +811,7 @@ kbd{border:1px solid var(--bd);border-radius:5px;padding:0 5px;font-size:11px;fo
   }
   function refinementUI() {
     const products = [...S.products.values()];
-    const categories = [...new Set(products.map(categoryOf).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+    const categories = [...new Set(products.flatMap(categoriesOf).filter(Boolean))].sort((a, b) => a.localeCompare(b));
     const brands = [...new Set(products.map(p => p.brand).filter(Boolean))].sort((a, b) => a.localeCompare(b));
     const units = new Set(products.map(p => p.unit?.base));
     const hasUnits = hasUnitPrices(), sort = effectiveSort(hasUnits);
@@ -913,7 +914,13 @@ kbd{border:1px solid var(--bd);border-radius:5px;padding:0 5px;font-size:11px;fo
   function ingest(items) {
     let fresh = 0;
     for (const p of items) {
-      if (!allowed(p) || S.products.has(p.id)) continue;
+      if (!allowed(p)) continue;
+      const existing = S.products.get(p.id);
+      if (existing) {
+        const category = categoryOf(p), categories = categoriesOf(existing);
+        if (!categories.includes(category)) existing.categories = [...categories, category];
+        continue;
+      }
       const prev = store.prices[p.id];
       p.isNew = prev == null; p.was = prev != null && prev > p.price ? prev : 0;
       p.unit = unitOf(p.title);
