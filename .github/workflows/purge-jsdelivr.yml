@@ -1,0 +1,22 @@
+name: Purge jsDelivr bookmarklet cache
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  purge:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Purge public loader and fallback URLs
+        run: |
+          result=0
+          for ref in main latest; do
+            for file in amazon-now-deals.js amazon-now-deals.full.js loader-bookmarklet.txt; do
+              curl --fail-with-body --silent --show-error --retry 2 --retry-all-errors --max-time 20 \
+                "https://purge.jsdelivr.net/gh/stymrj/amazon-now-deals-v2@${ref}/${file}" || result=1
+            done
+          done
+          exit "$result"

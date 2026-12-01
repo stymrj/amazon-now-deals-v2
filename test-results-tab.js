@@ -6,7 +6,7 @@
 const fs = require('fs'), path = require('path');
 const fullScanFixture = require('./fixtures/full-scan');
 const ROOT = __dirname;
-const src = fs.readFileSync(path.join(ROOT, 'amazon-now-deals.js'), 'utf8');
+const src = fs.readFileSync(path.join(ROOT, 'amazon-now-deals.full.js'), 'utf8');
 const scanConstants = src.match(/^  const QUICK_PAGE_CAP .*;$/m)[0] + '\n';
 let pass = 0, fail = 0;
 function check(name, ok, extra) {
@@ -928,6 +928,83 @@ function renderCards(products) {
   fabEvents.click?.({ detail: 1 });
   fabEvents.click?.({ detail: 0 });
   check('Deals button handles a keyboard click without repeating pointer activation', shows === 1);
+
+  {
+    const vm = require('node:vm');
+    const running = src.match(/const BUILD = \{ version: '([^']+)'/)[1];
+    const cmp = vm.runInNewContext('(' + grabFn('isNewerVersion') + ')');
+    check('release comparison is numeric and rejects invalid versions',
+      cmp('2.10.0', '2.9.10') && cmp('3.0.0', '2.99.0') && !cmp(running, running) && !cmp('2.4.1', running) && !cmp('bad', running));
+    const requests = [];
+    const base = 'https://satyamraj.in/Amazon-Now-Deals/';
+    let version = running, renders = 0, reloads = 0, blocked = false;
+    const context = vm.createContext({
+      lifecycle: new AbortController(), host: { style: { display: 'block' } }, retired: false,
+      window: { __ANR__: { build: { version: running } } },
+      location: { reload: () => { reloads++; } },
+      render: () => { renders++; },
+      fetch: async (url, options) => {
+        requests.push({ url, options });
+        if (blocked) throw new Error('Blocked');
+        return { ok: true, json: async () => ({ version }), text: async () =>
+          '/*! Amazon Now Deals release: ' + version + ' */\nwindow.__ANR__ = {build:{version:' + JSON.stringify(version) + '}};' };
+      }
+    });
+    const update = vm.runInContext('const RELEASE_URL = ' + JSON.stringify(base) + '; const BUILD = {version:' + JSON.stringify(running) + '}; ' +
+      grabFn('isNewerVersion') + '\n' + src.slice(src.indexOf('  let updateVersion ='), src.indexOf('  const api = {')) +
+      '({ checkForUpdate, reloadBuild, banner: () => updateVersion })', context);
+    await update.checkForUpdate();
+    check('manifest fetch bypasses cache without showing an update for the current version',
+      !update.banner() && renders === 0 && requests[0].url.startsWith(base + 'version.json?t=') && requests[0].options.cache === 'no-store');
+    blocked = true;
+    await update.checkForUpdate();
+    check('blocked manifest check is silent', !update.banner() && renders === 0 && reloads === 0);
+    blocked = false;
+    version = '2.10.0';
+    await update.checkForUpdate();
+    check('newer release rerenders to show the update', update.banner() === version && renders === 1);
+    await update.reloadBuild();
+    check('Reload evaluates the refreshed bundle without reloading the page',
+      context.window.__ANR__.build.version === version && requests.at(-1).url.startsWith(base + 'dist/deals.js?t=') &&
+      requests.at(-1).options.cache === 'no-store' && reloads === 0);
+    blocked = true;
+    await update.reloadBuild();
+    check('blocked replacement falls back to reloading the page', reloads === 1);
+
+    let updateClicks = 0, clickUpdate;
+    new Function('root', 'store', 'reloadBuild', clickCode)({ addEventListener: (_, fn) => { clickUpdate = fn; } }, {}, () => { updateClicks++; });
+    clickUpdate({ target: { closest: () => ({ dataset: { act: 'update' } }) } });
+    check('update banner wires the Reload button to the replacement action',
+      updateClicks === 1 && src.includes('Update available v${esc(updateVersion)}') && src.includes('data-act="update">Reload'));
+
+    const entry = fs.readFileSync(path.join(ROOT, 'amazon-now-deals.js'), 'utf8');
+    const bookmark = fs.readFileSync(path.join(ROOT, 'loader-bookmarklet.txt'), 'utf8').trim().slice('javascript:'.length);
+    const cdnPath = 'https://cdn.jsdelivr.net/gh/stymrj/amazon-now-deals-v2@main/';
+    for (const problem of ['', 'network', 'http', 'eval']) {
+      const injected = [];
+      let mounts = 0;
+      const previous = { build: { version: '2.4.1' }, destroy() { this.removed = true; } };
+      const scriptContext = vm.createContext({
+        window: { __ANR__: previous }, mount: () => { mounts++; },
+        fetch: async (url, options) => {
+          requests.push({ url, options });
+          if (problem === 'network') throw new Error('Blocked');
+          return { ok: problem !== 'http', text: async () => '/*! Amazon Now Deals release: ' + running + ' */\n' +
+            (problem === 'eval' ? 'throw new Error("Blocked");' : bootGuard + 'mount(); })();') };
+        },
+        document: { createElement: () => ({}), body: { appendChild: script => {
+          injected.push(script.src);
+          if (script.src.startsWith(cdnPath + 'amazon-now-deals.js?t=')) vm.runInContext(entry, scriptContext);
+          else if (script.src.startsWith(cdnPath + 'amazon-now-deals.full.js?t=')) vm.runInContext(bootGuard + 'mount(); })();', scriptContext);
+        } } }
+      });
+      vm.runInContext(bookmark, scriptContext);
+      await new Promise(setImmediate);
+      check('CDN bookmarklet replaces a stale panel via ' + (problem ? 'fallback after ' + problem : 'the hosted bundle'),
+        previous.removed && mounts === 1 && injected.length === (problem ? 2 : 1) &&
+        requests.at(-1).url.startsWith(base + 'dist/deals.js?t=') && requests.at(-1).options.cache === 'no-store');
+    }
+  }
 
   console.log('\n' + (fail ? 'FAIL: ' + fail + ' check(s) failed, ' + pass + ' passed' : 'PASS: all ' + pass + ' checks passed (70 items -> 70 cards)'));
   process.exit(fail ? 1 : 0);
