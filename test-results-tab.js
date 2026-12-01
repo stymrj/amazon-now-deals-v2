@@ -25,7 +25,7 @@ const head = src.slice(src.indexOf('(function () {'), end);
 const delays = [];
 const lib = (setTimeout => eval(head + `
 var store = { brandId: 'TESTBRAND1', lat: '28.61', lon: '77.20', groups: [] };
-return { extract, normalise, price, first, guessBrand, classifyFetchError, pageResult, extractFromSearchHtml, selfTest, toCSV, fetchPage, esc };
+return { extract, normalise, price, first, guessBrand, classifyFetchError, pageResult, extractFromSearchHtml, selfTest, toCSV, fetchPage, esc, jobs: P.jobs };
 })();`))((fn, ms) => { delays.push(ms); fn(); });
 
 // ---- grab unitOf (+ its UNITS table) from the Filtering section ----
@@ -100,6 +100,13 @@ function renderCards(products) {
 
   console.log('== 5. fetchPage with stubbed fetch: retry, metadata paging, /s fallback ==');
   const kwJob = { kind: 'kw', q: 'diwali', g: { name: 'Snacks (search)' } };
+  const iceCreamUrls = [];
+  global.window.fetch = async url => {
+    iceCreamUrls.push(new URL(url).pathname.split('/').pop());
+    return resp({ json: {} });
+  };
+  for (const job of lib.jobs({ groups: ['icecream'] })) await lib.fetchPage(job, 1, { stop: false });
+  check('only the Ice Cream Store job uses merch', iceCreamUrls.join() === 'category,category,category,category,merch');
   // 5a. tez returns the 70-item page, metadata says more pages exist.
   global.window.fetch = async () => resp({ json: fixture });
   let r = await lib.fetchPage(kwJob, 1, { stop: false });
