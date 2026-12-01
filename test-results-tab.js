@@ -427,6 +427,15 @@ function renderCards(products) {
   const hdCards = renderCards(hdVisible);
   const firstCard = hdCards.split('<article')[1] || '';
   check('first rendered card is the 95% off item', firstCard.indexOf('95% <small>OFF</small>') !== -1 && firstCard.indexOf('High Discount Number MRP Dal 1 kg') !== -1);
+  const fabEvents = {};
+  let shows = 0;
+  const fabCode = src.slice(src.indexOf('  const fabBtn ='), src.indexOf("  fabRoot.querySelector('.x')"));
+  new Function('fabRoot', 'api', fabCode)(
+    { querySelector: () => ({ addEventListener: (name, fn) => { fabEvents[name] = fn; } }) },
+    { show: () => { shows++; } });
+  fabEvents.click?.({ detail: 1 });
+  fabEvents.click?.({ detail: 0 });
+  check('Deals button handles a keyboard click without repeating pointer activation', shows === 1);
 
   console.log('\n' + (fail ? 'FAIL: ' + fail + ' check(s) failed, ' + pass + ' passed' : 'PASS: all ' + pass + ' checks passed (70 items -> 70 cards)'));
   process.exit(fail ? 1 : 0);

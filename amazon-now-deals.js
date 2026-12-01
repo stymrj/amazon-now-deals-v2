@@ -1122,6 +1122,7 @@ kbd{border:1px solid var(--bd);border-radius:5px;padding:0 5px;font-size:11px;fo
   fabRoot.innerHTML = `<style>
 .f{all:unset;box-sizing:border-box;cursor:pointer;display:flex;align-items:center;gap:9px;padding:7px 15px 7px 7px;border-radius:999px;background:${accent};color:#fff;font:800 15px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;box-shadow:0 8px 24px rgba(0,0,0,.28),0 0 0 2px rgba(255,255,255,.9);user-select:none;-webkit-user-select:none;touch-action:none;transition:transform .15s}
 .f:hover{transform:translateY(-2px)}.f.drag{cursor:grabbing;transform:scale(1.04)}
+.f:focus-visible{outline:2px solid white;outline-offset:2px}
 .mk{width:34px;height:34px;border-radius:50%;background:#ebf7ef;color:#06734a;display:grid;place-items:center}
 .n{background:#ebf7ef;color:#06734a;border-radius:99px;padding:3px 8px;font-size:12px}.n:empty{display:none}
 .x{all:unset;position:absolute;top:-7px;left:-7px;width:20px;height:20px;border-radius:50%;background:#111;color:#fff;display:grid;place-items:center;font:700 12px/1 sans-serif;cursor:pointer;opacity:.85}
@@ -1141,6 +1142,7 @@ kbd{border:1px solid var(--bd);border-radius:5px;padding:0 5px;font-size:11px;fo
     const moved = drag && drag.moved; drag = null; fabBtn.classList.remove('drag');
     if (moved) save(); else api.show();
   });
+  fabBtn.addEventListener('click', e => { if (e.detail === 0) api.show(); });
   fabRoot.querySelector('.x').addEventListener('click', () => { fab.remove(); });
   function updateFab() {
     const n = S.products.size ? filtered().length : 0;
