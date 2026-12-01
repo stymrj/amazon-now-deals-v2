@@ -266,7 +266,10 @@
   // ── Export helpers ───────────────────────────────────────────────────────────
   function toCSV(list) {
     const rows = [['Title', 'Brand', 'Category', 'Price', 'MRP', 'Discount %', 'Saving', 'In stock', 'URL']].concat(list.map(p => [p.title, p.brand, p.cat, p.price, p.mrp, p.disc, p.save, p.inStock, p.url]));
-    return rows.map(r => r.map(c => '"' + String(c).replace(/"/g, '""') + '"').join(',')).join('\n');
+    return rows.map(r => r.map(c => {
+      const text = typeof c === 'string' && /^[\s]*[=+\-@]/.test(c) ? "'" + c : String(c);
+      return '"' + text.replace(/"/g, '""') + '"';
+    }).join(',')).join('\n');
   }
   // Live data can only be read from the store's own site, inside your logged-in tab.
   const OFFSITE = !P.hostRe.test(location.hostname);

@@ -89,6 +89,11 @@ function renderCards(products) {
   console.log('== 4. CSV export + unit price ==');
   const csv = lib.toCSV(items.slice(0, 2));
   check('CSV has header + 2 rows', csv.split('\n').length === 3 && csv.indexOf('"Title","Brand","Category"') === 0);
+  for (const prefix of ['=', '+', '-', '@', ' =']) {
+    const row = lib.toCSV([{ ...items[0], title: prefix + 'test', brand: 'Quoted "brand"', save: -5 }]).split('\n')[1];
+    check('CSV neutralizes ' + JSON.stringify(prefix) + ' in text and preserves numeric cells',
+      row.startsWith(`"'${prefix}test","Quoted ""brand""",`) && row.includes(',"-5",'));
+  }
   check('unit price: 10 kg', JSON.stringify(unitOf('Test Atta 10 kg')) === JSON.stringify({ base: 'kg', qty: 10 }));
   check('unit price: 500 g = 0.5 kg', unitOf('Sugar 500 g').qty === 0.5);
   check('unit price: 1 L', unitOf('Milk 1 L').base === 'L');
