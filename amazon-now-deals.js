@@ -89,7 +89,7 @@
     if (!title || !sell) return null;
     let mrp = price(y.listPrice); if (mrp < sell) mrp = sell;
     let disc = y.savings && y.savings.percentage != null ? pctOf(y.savings.percentage) : NaN;
-    if (!(disc >= 0)) disc = mrp > sell ? Math.round((mrp - sell) / mrp * 100) : 0;
+    if (!(disc > 0)) disc = mrp > sell ? Math.round((mrp - sell) / mrp * 100) : 0;
     const hi = y.heroImage || {}, pi = (y.productImages && y.productImages[0]) || {};
     const img = hi.mediumResImageUrl || hi.lowResImageUrl || hi.highResImageUrl || pi.lowResImageUrl || pi.highResImageUrl || (typeof y.image === 'string' ? y.image : '') || '';
     const brand = first(y.brand, y.brandName, y.brandText, y.byLine, y.byline, y.manufacturer) || guessBrand(title);

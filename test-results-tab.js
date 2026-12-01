@@ -75,6 +75,9 @@ function renderCards(products) {
   check('string buyingPrice parsed (item 6)', items[5].price === 104, 'got ' + items[5].price);
   check('missing listPrice falls back to mrp = price (item 1)', items[0].mrp === items[0].price);
   check('discount computed from prices when savings missing (item 8)', items[7].disc === Math.round((336 - 106) / 336 * 100), 'got ' + items[7].disc);
+  const zeroSavings = { title: 'Rice', buyingPrice: 10, listPrice: 100, savings: { percentage: 0 } };
+  check('zero savings uses the price-derived discount, but keeps zero when prices match',
+    lib.normalise(zeroSavings, 'Pantry').disc === 90 && lib.normalise({ ...zeroSavings, listPrice: 10 }, 'Pantry').disc === 0);
 
   console.log('== 2. built-in self-test (same function the sidebar button runs) ==');
   const st = lib.selfTest();
