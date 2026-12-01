@@ -387,6 +387,7 @@
     const now = Date.now(), h = store.hist;
     S.products.forEach(p => {
       store.prices[p.id] = p.price;
+      if (store.list[p.id]) (store._cache ||= {})[p.id] = p;
       const a = h[p.id] || (h[p.id] = []), last = a[a.length - 1];
       if (!last || last[1] !== p.price || now - last[0] > 864e5) { a.push([now, p.price]); if (a.length > 10) a.shift(); }
     });

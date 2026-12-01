@@ -364,6 +364,12 @@ function renderCards(products) {
     { addEventListener: (name, fn) => { shoppingListClicks[name] = fn; } }, { open: url => opened.push(url) });
   shoppingListClicks.click({ target: { closest: () => ({ dataset: { act: 'openlinks' } }) } });
   check('Open all resolves a cached shopping-list product with no current scan', opened.join() === cachedURL);
+  const listStore = { list: { cached: 2 }, _cache: { cached: { price: 99 } }, hist: {}, prices: {} };
+  const scanProducts = [ ['cached', { id: 'cached', price: 25 }], ['unsaved', { id: 'unsaved', price: 50 }] ];
+  new Function('S', 'store', grabFn('recordPrices') + '\nrecordPrices();')(
+    { products: new Map(scanProducts) }, listStore);
+  check('recordPrices refreshes the saved-list cache for reload without caching unsaved products',
+    listStore._cache.cached.price === 25 && listStore._cache.unsaved === undefined && listStore.list.cached === 2);
   const pricePanel = new Function('S', 'P', 'KEY', 'localStorage', 'root', 'render', '$inr',
     storeCode + src.slice(filterStart, filterEnd) + eventCode + clickCode + '\nreturn filtered;');
   let savedSettings = JSON.stringify({ minDisc: 0, maxPrice: 75 });
