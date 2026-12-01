@@ -1080,7 +1080,13 @@ kbd{border:1px solid var(--bd);border-radius:5px;padding:0 5px;font-size:11px;fo
       case 'dec': if (--store.list[id] <= 0) delete store.list[id]; save(); render(); break;
       case 'clearlist': store.list = {}; save(); render(); break;
       case 'copylist': copy(listText() || 'Empty list', 'List copied'); break;
-      case 'openlinks': Object.keys(store.list).map(listProduct).filter(p => p && p.url).forEach(p => window.open(p.url, '_blank', 'noopener')); break;
+      case 'openlinks': {
+        const ids = Object.keys(store.list);
+        const live = [], cached = [];
+        for (const id of ids) (S.products.has(id) ? live : cached).push(id);
+        [...live, ...cached].map(listProduct).filter(p => p && p.url).forEach(p => window.open(p.url, '_blank', 'noopener'));
+        break;
+      }
       case 'copyall': copy(filtered().slice(0, 20).map(p => `${p.disc}% off · ${p.title} · ${$inr(p.price)} (MRP ${$inr(p.mrp)})${p.url ? '\n' + p.url : ''}`).join('\n'), 'Top 20 deals copied'); break;
       case 'csv': {
         const a2 = document.createElement('a'); a2.href = URL.createObjectURL(new Blob([toCSV(filtered())], { type: 'text/csv' })); a2.download = 'amazon-now-deals.csv'; a2.click(); toast('CSV downloaded'); break;

@@ -359,11 +359,19 @@ function renderCards(products) {
   const shoppingListClicks = {};
   const opened = [];
   const cachedURL = 'https://www.amazon.in/dp/B0CACHE001';
+  const liveURL = 'https://www.amazon.in/dp/B0LIVE0001';
+  const listState = { products: new Map() };
+  const listPrefs = { list: { cached: 1 }, _cache: { cached: { url: cachedURL } } };
   new Function('S', 'store', 'root', 'window', grabFn('listProduct') + clickCode)(
-    { products: new Map() }, { list: { cached: 1 }, _cache: { cached: { url: cachedURL } } },
+    listState, listPrefs,
     { addEventListener: (name, fn) => { shoppingListClicks[name] = fn; } }, { open: url => opened.push(url) });
   shoppingListClicks.click({ target: { closest: () => ({ dataset: { act: 'openlinks' } }) } });
   check('Open all resolves a cached shopping-list product with no current scan', opened.join() === cachedURL);
+  opened.length = 0;
+  listState.products.set('live', { url: liveURL });
+  listPrefs.list.live = 1;
+  shoppingListClicks.click({ target: { closest: () => ({ dataset: { act: 'openlinks' } }) } });
+  check('Open all attempts live results before cached-only links', opened.join() === [liveURL, cachedURL].join(), opened.join());
   const listStore = { list: { cached: 2 }, _cache: { cached: { price: 99 } }, hist: {}, prices: {} };
   const scanProducts = [ ['cached', { id: 'cached', price: 25 }], ['unsaved', { id: 'unsaved', price: 50 }] ];
   new Function('S', 'store', grabFn('recordPrices') + '\nrecordPrices();')(
