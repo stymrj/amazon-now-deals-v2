@@ -41,11 +41,11 @@
 
 | Option | Open | What to do |
 | --- | --- | --- |
-| **Desktop bookmarklet** | [Installer](https://satyamraj.in/Amazon-Now-Deals/#install) · [Full bookmarklet text](https://satyamraj.in/Amazon-Now-Deals/dist/bookmarklet.txt) | Drag **Amazon Now Deals** onto your bookmarks bar. |
+| **Desktop bookmarklet** | [Installer](https://satyamraj.in/Amazon-Now-Deals/#install) · [Copyable loader](https://satyamraj.in/Amazon-Now-Deals/dist/loader.txt) | Drag **Amazon Now Deals** onto your bookmarks bar. It loads the latest published version each time. |
 | **Mobile loader** | [Installer](https://satyamraj.in/Amazon-Now-Deals/#install) · [Copyable loader](https://satyamraj.in/Amazon-Now-Deals/dist/loader.txt) | Tap **Copy mobile loader**, then paste it into a bookmark’s **URL** field. |
 | **Userscript** | [Install userscript](https://satyamraj.in/Amazon-Now-Deals/dist/amazon-now-deals.user.js) | Open with Tampermonkey or Violentmonkey and confirm installation. |
 
-This repository is the CDN bookmarklet source. To use this version instead of the hosted installer, copy the single line in [`loader-bookmarklet.txt`](loader-bookmarklet.txt) into a bookmark’s **URL** field. It loads [the script from jsDelivr](https://cdn.jsdelivr.net/gh/stymrj/amazon-now-deals-v2@main/amazon-now-deals.js). The installer and userscript links above serve the companion [hosted build](https://github.com/stymrj/Amazon-Now-Deals).
+To use the CDN bookmarklet, copy the single line in [`loader-bookmarklet.txt`](loader-bookmarklet.txt) into a bookmark’s **URL** field. Existing CDN bookmarks keep working. They use the same [jsDelivr URL](https://cdn.jsdelivr.net/gh/stymrj/amazon-now-deals-v2@main/amazon-now-deals.js), which now loads the latest bundle from the [hosted build](https://github.com/stymrj/Amazon-Now-Deals). If that bundle cannot load, the shim tries [the full fallback from jsDelivr](https://cdn.jsdelivr.net/gh/stymrj/amazon-now-deals-v2@main/amazon-now-deals.full.js). Pushes to this repo’s `main` purge the CDN cache for both files.
 
 ## Quick start
 
@@ -81,7 +81,7 @@ For the public Node.js bot and scheduled GitHub Actions setup, see the [companio
 
 | Question | What to try |
 | --- | --- |
-| **Why am I seeing an old layout?** | Reload the Amazon Now tab and run the bookmark again. Check the **version and commit badge** in the header. If an older hosted bookmark only toggles the old panel, replace it with the current loader from the installer. |
+| **Why am I seeing an old layout?** | Check the **version and commit badge** in the header. The loader fetches the current build each time you run it. If you see **Update available**, choose **Reload** to replace the panel in this tab. If you saved an older full-code or toggle-only hosted bookmark, replace it once with the current loader from the installer. |
 | **How do I change delivery location?** | Click **Delivering to …** or **Set location** in the panel header. If Amazon’s picker isn’t available, use the address link. Reopen the panel and rescan for the new location. If the Brand ID is missing, reload Amazon Now or enter the correct ID in **Tools**. The tool does not infer an outlet name from a pincode. |
 | **Why are there zero deals or a 503?** | Confirm Amazon Now shows stock in the same browser tab with your signed-in account and delivery address. Complete any verification and retry. Try **Reset filters**, a wider preset, or **Deep scan** if scoped search results are unverified. |
 | **What should I send in a bug report?** | Include the build badge and **Scan details**. **Tools → Copy debug report** gives request status, counts, and active filters, and may include your delivery pincode and Brand ID. It redacts search terms and keeps only the tag structure of the empty HTML preview. Review it before sharing. Never share your cookies or Telegram token. |

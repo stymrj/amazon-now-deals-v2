@@ -1,0 +1,47 @@
+name: Purge jsDelivr bookmarklet cache
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  purge:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Purge public loader and fallback URLs
+        run: |
+          purge() {
+            local path="$1" response id attempt url
+            local endpoint=https://purge.jsdelivr.net
+            url="$endpoint/$path"
+            for attempt in 1 2 3; do
+              if response=$(curl --fail-with-body --silent --show-error --max-time 20 "$url"); then
+                if jq -e '
+                  .status == "finished" and
+                  (.paths | type == "object" and length > 0) and
+                  all(.paths[];
+                    (.throttled != true) and (.failed != true) and (.status != "failed") and
+                    all((.providers // {})[]; . == true))
+                ' <<< "$response" > /dev/null; then
+                  printf 'Purged %s\n' "$path"
+                  return 0
+                fi
+                id=$(jq -r 'select(.status != "finished") | .id // empty' <<< "$response")
+                url="$endpoint/$path"
+                if [[ "$id" =~ ^[a-zA-Z0-9_-]+$ ]]; then url="$endpoint/status/$id"; fi
+                printf 'Attempt %s: purge not successful for %s: %s\n' "$attempt" "$path" "$response" >&2
+              fi
+              if [[ "$attempt" != 3 ]]; then sleep "$((attempt * 2))"; fi
+            done
+            echo "::error::Could not purge $path"
+            return 1
+          }
+          result=0
+          for ref in main latest; do
+            for file in amazon-now-deals.js amazon-now-deals.full.js loader-bookmarklet.txt; do
+              purge "gh/stymrj/amazon-now-deals-v2@${ref}/${file}" || result=1
+            done
+          done
+          exit "$result"
