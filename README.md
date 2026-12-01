@@ -6,17 +6,10 @@ A lightweight, powerful browser bookmarklet that extracts and displays top deals
 
 ## ✨ Features
 
-- **Instant Keyword Search Deals**: Type any keyword (e.g. *"sweets"*, *"chips"*, *"paneer"*) to automatically fetch, paginate, and sort all matching results across all pages without manual DOM scrolling.
-- **Multi-Category Selection**: Select up to **2 categories** per fetch.
-- **In-Page Live Search & Filter**: Instant search bar in the results tab to filter products by title or brand in real time.
-- **Brand & Category Dropdown Filters**: Filter deals dynamically by specific brands and categories with real-time deal count badges.
-- **Dynamic Sorting**: Sort deals on-the-fly by **Discount: High to Low** (default), **Price: Low to High**, or **Price: High to Low**.
-- **Responsive Grid**:
-  - 🖥️ **Desktop**: 5 columns
-  - 📱 **Mobile**: 3 columns
-- **High-Visibility Green Discount Badges**: Two-line green badge (`55%` / `Off`) clearly overlaid on each product card.
-- **1-Click Navigation**: The entire product card is clickable and links directly to the Amazon product page (`https://www.amazon.in/dp/{asin}`).
-- **De-duplication**: Aggregates and deduplicates identical ASINs across multiple categories / search pages.
+- **Top discounts**: Searches the Amazon Now 70%+ discount refiner first, then the broader catalog without a price ceiling. Results are ranked by discount and deduplicated across pages.
+- **Keyword and category scans**: Submit a keyword to fetch results from Amazon Now, or scan the categories you select.
+- **Multi-select filters**: Combine discount bands, price bands and available categories. Filter the current results by title or brand as you type.
+- **Compact, responsive deals grid**: Green discount badges, live counts, alternate sorting in **All deals**, and links to each product.
 - **Safe & Private**: Runs directly in your browser using your active Amazon session. No credentials or personal data are stored or transmitted elsewhere.
 
 ---
@@ -69,11 +62,10 @@ javascript:(function(){var s=document.createElement('script');s.src='https://cdn
    - **On Mobile Chrome**: Tap the address bar, type `Amazon Deals`, and tap the bookmark result with the ⭐ star icon.
    - **On Mobile Safari**: Open your bookmarks menu and tap `⚡ Amazon Deals`.
 
-3. A floating yellow **"Deals"** button will appear in the bottom-right corner.
-4. Click **"Deals"**:
-   - **Search Any Product**: Type a keyword (e.g. *sweets*, *chips*, *milk*) and click **"Search Deals"** to fetch all pages of deals automatically without scrolling.
-   - **Browse Categories**: Select 1 or 2 categories (`✓`) and click **"Fetch Deals"**.
-5. A new tab will open displaying all available deals sorted by the highest discount percentage!
+3. Click **Fetch top discounts** to search the store without a fixed price cap. To browse selected aisles, use **Scan categories**. For a keyword search against Amazon Now, type the keyword in the search field and press Enter or the adjacent submit button.
+4. Choose multiple discount or price bands to narrow the results. **Best deals** keeps the highest percentage discounts first.
+
+If Amazon returns HTTP 503 or reports an unsupported session, open Amazon Now normally and verify that products are available for your signed-in delivery location. The bookmarklet cannot fetch stock Amazon does not expose to that session.
 
 ---
 
@@ -81,7 +73,6 @@ javascript:(function(){var s=document.createElement('script');s.src='https://cdn
 
 - [`bot/`](bot/) - Automated Telegram deals bot (Python) with concurrent category workers, cache deduplication, and price-drop tracking.
 - [`amazon-now-deals.js`](amazon-now-deals.js) - Full, readable, and documented developer source code for browser bookmarklet.
-- [`amazon-now-deals-bookmarklet.txt`](amazon-now-deals-bookmarklet.txt) - Standalone minified bookmarklet code.
 - [`loader-bookmarklet.txt`](loader-bookmarklet.txt) - 1-line bookmarklet loader template.
 - [`.env.example`](.env.example) - Template environment file for the Telegram bot.
 - [`README.md`](README.md) - Project documentation.
