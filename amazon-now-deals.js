@@ -106,7 +106,7 @@
     })(root, 0);
     return out;
   }
-  async function fetchPage(job, page, ctl, offset = (page - 1) * 10) {
+  async function fetchPage(job, page, ctl, offset = (page - 1) * (job.kind === 'cat' ? 1 : 10)) {
     const bid = brandId();
     if (job.kind === 'top') return fetchSearchPage(job, page, ctl, bid);
     if (!bid) {
@@ -325,7 +325,7 @@
             if (items.length && items.every(p => seen.has(p.id))) break;
             for (const p of items) seen.add(p.id);
           }
-          offset = items.nextOffset ?? offset + 10;
+          offset = items.nextOffset ?? offset + (job.kind === 'cat' ? 1 : 10);
         }
       } catch (e) { if (!ctl.stop) S.errors++; }
       S.done++; scheduleRender();

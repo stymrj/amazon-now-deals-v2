@@ -132,6 +132,17 @@ function renderCards(products) {
     }, () => {}, () => {}, () => {}, msg => toasts.push(msg), 0);
   await runScan();
   check('browser scan follows cursor across empty pages and stops on hasMoreWidgets=false', offsets.join() === '0,24,31', offsets.join());
+  offsets.length = 0;
+  const fallbackPages = [cursorPage(undefined, true), cursorPage(8, true), cursorPage(undefined, true), cursorPage(undefined, false)];
+  const [categoryJob] = lib.jobs({ groups: ['icecream'] });
+  scanJobs[0] = categoryJob;
+  global.window.fetch = async url => {
+    offsets.push(new URL(url).searchParams.get('offset'));
+    return fallbackPages.shift();
+  };
+  await runScan();
+  check('category scan increments cursorless offsets by one and follows explicit cursors', offsets.join() === '0,1,8,9', offsets.join());
+  scanJobs[0] = kwJob;
   // 5b. tez empty on page 1 -> /s HTML fallback returns cards (sponsored skipped).
   const html = '<div data-asin="B0FB000001" data-component-type="s-search-result"><h2><a><span>Diwali Diya Set</span></a></h2><span data-csa-c-price-to-pay="99" data-csa-c-strike-through-price="329"></span><img class="s-image" src="https://example.com/d1.jpg"></div>'
     + '<div data-asin="B0FB000002"><h2><a><span>Sponsored Diya</span></a></h2><span class="puis-sponsored-label-text">Sponsored</span><span data-csa-c-price-to-pay="10" data-csa-c-strike-through-price="20"></span></div>'
