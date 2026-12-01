@@ -4,6 +4,7 @@
 // fetched item renders as a card. Also covers the self-test, the /s HTML fallback,
 // retry/backoff, error diagnostics, CSV export and unit-price math. No network.
 const fs = require('fs'), path = require('path');
+const fullScanFixture = require('./fixtures/full-scan');
 const ROOT = __dirname;
 const src = fs.readFileSync(path.join(ROOT, 'amazon-now-deals.js'), 'utf8');
 let pass = 0, fail = 0;
@@ -17,6 +18,20 @@ global.window = { fetch: null };
 global.document = { cookie: '', querySelector: () => null, querySelectorAll: () => [], documentElement: { innerHTML: '' } };
 global.location = { hostname: 'www.amazon.in', search: '' };
 global.sessionStorage = { getItem: () => null, setItem: () => {} };
+global.DOMParser = class {
+  parseFromString(html) {
+    return {
+      querySelectorAll: selector => selector.startsWith('div[data-asin]')
+        ? [...html.matchAll(/<div\b[^>]*\bdata-asin=["']([^"']+)["']/g)].map(match => ({ getAttribute: () => match[1] }))
+        : [],
+      querySelector: selector => {
+        const target = selector.match(/page=(\d+)/)?.[1];
+        if (!target) return /s-pagination-next s-pagination-disabled/.test(html);
+        return /<a[^>]*\bs-pagination-next\b/.test(html) || new RegExp('href="[^"]*page=' + target + '(?=[&"])').test(html);
+      }
+    };
+  }
+};
 
 // ---- load the fetch layer: everything up to the OFFSITE line, plus a store stub ----
 const end = src.indexOf('  // Live data can only be read');
@@ -25,7 +40,7 @@ const head = src.slice(src.indexOf('(function () {'), end);
 const delays = [];
 const lib = (setTimeout => eval(head + `
 var store = { brandId: 'TESTBRAND1', lat: '28.61', lon: '77.20', groups: [] };
-return { extract, normalise, price, first, guessBrand, classifyFetchError, pageResult, extractFromSearchHtml, selfTest, toCSV, fetchPage, esc, jobs: P.jobs };
+return { extract, normalise, price, first, guessBrand, classifyFetchError, pageResult, extractFromSearchHtml, selfTest, toCSV, fetchPage, esc, jobs: P.jobs, allAisles: P.allAisles, searchJobs: P.searchJobs };
 })();`))((fn, ms) => { delays.push(ms); fn(); });
 
 // ---- grab unitOf (+ its UNITS table) from the Filtering section ----
@@ -121,13 +136,14 @@ function renderCards(products) {
     offsets.push(new URL(url).searchParams.get('offset'));
     return nextPages.shift();
   };
-  const scanStore = { depth: 5, favs: [] };
+  const scanStore = { favs: [], list: {} };
   const scanState = { products: new Map(), fetchErrors: new Map(), tab: 'best' };
   const scanJobs = [kwJob];
   const toasts = [];
+  let scanAisles = [];
   const runScan = new Function('P', 'store', 'S', 'OFFSITE', 'render', 'scheduleRender', 'ingest', 'recordPrices', 'save', 'notify', 'toast', 'rq',
     'return async ' + grabFn('scan'))(
-    { jobs: () => scanJobs, fetchPage: lib.fetchPage }, scanStore, scanState,
+    { jobs: () => scanJobs, allAisles: () => scanAisles, searchJobs: lib.searchJobs, pace: async () => {}, fetchPage: lib.fetchPage }, scanStore, scanState,
     false, () => {}, () => {}, products => {
       const before = scanState.products.size;
       for (const p of products) if (!scanState.products.has(p.id)) scanState.products.set(p.id, p);
@@ -165,6 +181,13 @@ function renderCards(products) {
   const topUrls = [];
   const nextLink = '<a class="s-pagination-item s-pagination-next" href="?page=2">Next</a>';
   const highDeal = '<div data-asin="B0FB000004"><h2>High Discount Deal</h2><span data-csa-c-price-to-pay="₹20"></span><span class="a-price" data-a-strike><span class="a-offscreen">₹400</span></span></div>';
+  global.window.fetch = async url => {
+    const { pathname, searchParams } = new URL(url);
+    if (pathname !== '/s') return resp({ json: { data: { metadata: { hasMoreWidgets: false } } } });
+    return resp({ ct: 'text/html', text: searchParams.get('page') === '1' ? html + nextLink : highDeal });
+  };
+  await runScan();
+  check('keyword aisle fallback follows all advertised search pages', scanState.products.size === 3 && scanState.scanDetails[0].pages === 2);
   const isRefined = url => new URL(url).searchParams.get('rh')?.includes('p_n_pct-off-with-tax:27060457031');
   global.window.fetch = async (url, options) => {
     if (isRefined(url)) return resp({ ct: 'text/html', text: '' });
@@ -205,13 +228,17 @@ function renderCards(products) {
   const keywordUrls = [];
   global.window.fetch = async url => {
     const params = new URL(url).searchParams;
-    keywordUrls.push([Boolean(isRefined(url)), params.get('k'), params.get('page'), params.has('p_36')]);
-    const htmlPage = isRefined(url) ? highDeal : params.get('page') === '1' ? highDeal + nextLink : html;
+    const sort = params.get('s');
+    keywordUrls.push([Boolean(isRefined(url)), params.get('k'), params.get('page'), sort]);
+    const htmlPage = isRefined(url) || sort === 'relevanceblender' ? highDeal : params.get('page') === '1' ? highDeal + nextLink : html;
     return resp({ ct: 'text/html', text: htmlPage });
   };
   await runScan('top', 'diwali sweets');
-  check('keyword scan prioritizes the 70%+ refiner, also pages the uncapped search and dedupes across both',
-    JSON.stringify(keywordUrls) === JSON.stringify([[true, 'diwali sweets', '1', false], [false, 'diwali sweets', '1', false], [false, 'diwali sweets', '2', false]])
+  check('keyword scan runs the 70%+ refiner, pages the uncapped search, and includes reference relevance results',
+    keywordUrls.map(row => row.join()).sort().join(';') === [
+      'true,diwali sweets,1,pct-off-with-tax', 'false,diwali sweets,1,pct-off-with-tax',
+      'false,diwali sweets,2,pct-off-with-tax', 'false,diwali sweets,1,relevanceblender'
+    ].sort().join(';')
     && scanState.products.size === 3 && [...scanState.products.values()].sort(byDisc)[0].disc === 95);
   // 5c. 503 twice, then success -> retry with backoff recovers.
   let calls = 0;
@@ -248,14 +275,14 @@ function renderCards(products) {
   global.window.fetch = async url => jobResponses[new URL(url).searchParams.get('keyword')];
   await runScan();
   const mixedResults = new Function('S', 'store', 'OFFSITE', 'filtered', 'bestView', 'esc', 'refinementUI',
-    grabFn('scanStatus') + '\n' + grabFn('mainView') + '\nreturn mainView();')(
+    grabFn('scanStatus') + '\n' + grabFn('scanDetails') + '\n' + grabFn('mainView') + '\nreturn mainView();')(
     scanState, scanStore, false, () => [], () => 'Deals visible', lib.esc, () => '');
   const [refused, noData] = [403, 204].map(status => lib.classifyFetchError(status, ''));
   check('mixed scan keeps results and lists each fetch problem once, counting repeats', mixedResults.includes('Deals visible')
     && mixedResults.includes('3 categories failed') && mixedResults.includes(refused + ' (×2)')
     && mixedResults.includes(noData) && mixedResults.split(refused).length === 2 && mixedResults.split(noData).length === 2);
 
-  console.log('== 6. numeric limits and scan depth keep the active control in place ==');
+  console.log('== 6. numeric limits keep the active control in place ==');
   const tgStorage = { tg: { token: 'old-fixture', chat: '123' } };
   let persistedTg;
   const tgInit = src.slice(src.indexOf('  // ───────────────────────── Telegram alerts'), src.indexOf('  async function tgSend('));
@@ -284,13 +311,13 @@ function renderCards(products) {
       writes === before && (key === 'minDisc' ? rangeStore.minDisc : rangeStore.tg.minDisc) === previous
       && rangeStore.discountBands.join() === '50,80');
   }
-  for (const [key, values] of [['depth', [2, 4]], ['minDisc', [10, 35]], ['maxPrice', [100, 200]]]) {
+  for (const [key, values] of [['minDisc', [10, 35]], ['maxPrice', [100, 200]]]) {
     const before = renders, previous = rangeStore[key];
     for (const value of values) handlers.input({ target: { dataset: { in: key }, value: String(value) } });
     if (key === 'minDisc') check('minDisc keeps the previous filter until commit', renders === before && rangeStore[key] === previous);
     else check(key + ' updates without re-rendering on input', renders === before && rangeStore[key] === values[1]);
     handlers.change({ target: { dataset: { in: key }, value: String(values[1]), validity: { valid: true } } });
-    check(key + ' renders only if it changes deal filters', renders === before + (key === 'depth' ? 0 : 1));
+    check(key + ' renders when it changes deal filters', renders === before + 1);
   }
   check('a valid minDisc commit saves the new minimum and replaces the selected bands',
     rangeStore.minDisc === 35 && !rangeStore.discountBands.length);
@@ -359,6 +386,43 @@ function renderCards(products) {
 
   const storeCode = src.slice(src.indexOf('  const defaults ='), src.indexOf('  store.groups ='));
   const clickCode = src.slice(src.indexOf("  root.addEventListener('click'"), src.indexOf("  document.addEventListener('keydown'"));
+  scanAisles = lib.allAisles();
+  const { search, category, searchPages, aislePages, pageSize, aisle, asin } = fullScanFixture;
+  const scannedAisles = new Set();
+  const requests = [];
+  global.window.fetch = async url => {
+    const { pathname, searchParams } = new URL(url);
+    requests.push(url);
+    if (pathname === '/s') return resp({ ct: 'text/html', text: search(Number(searchParams.get('page')), isRefined(url)) });
+    const node = searchParams.get('nodeId');
+    scannedAisles.add(node);
+    return resp({ json: category(node, Number(searchParams.get('offset'))) });
+  };
+  await runScan('top');
+  const fullCount = (searchPages + aislePages) * pageSize + 1;
+  check('top scan follows all search variants and every aisle, retaining hundreds of unique products',
+    scannedAisles.size === 98 && scanState.products.size === fullCount
+    && scanState.products.has(asin('S', 999)) && scanState.products.has(asin('C', aislePages * pageSize - 1)),
+    scannedAisles.size + ' aisles, ' + scanState.products.size + ' unique deals');
+  check('top scan requests the reference under-₹50 partition and does not fetch past the terminal search page',
+    requests.filter(url => new URL(url).searchParams.get('rh')?.includes('p_36:0-5000')).length === searchPages
+    && scanState.scanDetails.filter(source => source.job.kind === 'top').every(source => source.pages === searchPages && source.stop === 'No next page'));
+  const diagnostic = new Function('S', 'esc', grabFn('scanDetails') + '\nreturn scanDetails();')(scanState, lib.esc);
+  check('scan details report per-source pages, parsed/kept counts and stop reasons',
+    scanState.scanDetails.find(source => source.job.node === aisle).pages === aislePages
+    && scanState.scanDetails.reduce((sum, source) => sum + source.kept, 0) === fullCount
+    && diagnostic.includes('No next page') && diagnostic.includes('421 kept'));
+  const moreHandlers = {};
+  const grid = new Function('S', 'store', 'root', 'render', 'card', grabFn('dealGrid') + clickCode + '\nreturn dealGrid;')(
+    scanState, scanStore, { addEventListener: (name, fn) => { moreHandlers[name] = fn; } }, () => {}, renderCard);
+  const fullDeals = [...scanState.products.values()];
+  let markup = grid(fullDeals, 'grid');
+  for (let batch = 1; batch < Math.ceil(fullCount / 60) && markup.includes('data-act="more"'); batch++) {
+    moreHandlers.click({ target: { closest: () => ({ dataset: { act: 'more' } }) } });
+    markup = grid(fullDeals, 'grid');
+  }
+  check('Show more can render all 421 retained products without a display ceiling',
+    (markup.match(/<article class="card\b/g) || []).length === fullCount && !markup.includes('data-act="more"'));
   const shoppingListClicks = {};
   const opened = [];
   const cachedURL = 'https://www.amazon.in/dp/B0CACHE001';
