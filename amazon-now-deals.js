@@ -1,7 +1,7 @@
 /*!
  * PriceDrop Hunter for Amazon Now
  * Runs in your own browser session as a bookmarklet or userscript.
- * Search pagination adapted from jairaj26/amazon-now-deals.
+ * Search requests, parsing and pagination adapted from jairaj26/amazon-now-deals.
  * Copyright (c) 2026 Jairaj Munirathnam; MIT License (see LICENSE).
  */
 (function () {
@@ -68,8 +68,7 @@
     if (ct && ct.indexOf('json') < 0) return 'Amazon returned a web page instead of data (signed out or a robot check). Open amazon.in normally, complete any check, then retry.';
     return 'Amazon returned HTTP ' + status + ' instead of deal data.';
   }
-  function brandId() {
-    if (store.brandId) return store.brandId;
+  function detectBrandId() {
     try {
       const v = sessionStorage.getItem('__aznowBrandId'); if (v) return v;
       const q = new URLSearchParams(location.search);
@@ -83,6 +82,13 @@
       if (hm && hm[1]) return hm[1];
       return '';
     } catch (e) { return ''; }
+  }
+  function brandId() {
+    const bid = detectBrandId() || store.brandId;
+    if (bid) {
+      try { sessionStorage.setItem('__aznowBrandId', bid); } catch (e) { /* storage unavailable */ }
+    }
+    return bid;
   }
   const first = (...v) => { for (const x of v) { const s = x && typeof x === 'object' ? (x.name || x.displayName || x.text) : x; if (s) return String(s); } return ''; };
   function normalise(y, cat) {
@@ -109,15 +115,24 @@
     })(root, 0);
     return out;
   }
+  function hasResponseScope(response, requestUrl) {
+    if (!response.url) return false;
+    const requested = new URL(requestUrl);
+    const received = new URL(response.url);
+    if (received.origin !== requested.origin || received.pathname !== requested.pathname) return false;
+    const keys = requested.pathname === '/s' ? ['i', 'srs', 'bbn', 'rh', 'almBrandId'] : ['nodeId', 'brandId'];
+    return keys.every(key => requested.searchParams.get(key) === received.searchParams.get(key));
+  }
+  const UNSCOPED_RESULTS = 'Amazon returned results outside the requested Amazon Now scope. Check your Amazon Now delivery address and scan again.';
   async function fetchPage(job, page, ctl, offset = (page - 1) * (job.kind === 'cat' ? 1 : 10)) {
     const bid = brandId();
-    if (job.kind === 'top') return fetchSearchPage(job, page, ctl, bid);
     if (!bid) {
       return pageResult([], false, 'No Brand ID found. Open amazon.in/tez/browse/home so your Amazon Now address and brand ID are set, then scan again.');
     }
+    if (job.kind === 'top') return fetchSearchPage(job, page, ctl, bid);
     const url = job.kind === 'kw'
       ? 'https://www.amazon.in/tez/browse/searchByKeyword?keyword=' + encodeURIComponent(job.q) + '&brandId=' + encodeURIComponent(bid) + '&offset=' + offset + '&spellCorrectionDisabled=false'
-      : 'https://www.amazon.in/tez/browse/' + (job.merch ? 'merch' : 'category') + '?nodeId=' + job.node + '&brandId=' + encodeURIComponent(bid) + '&offset=' + offset;
+      : 'https://www.amazon.in/tez/browse/' + (job.merch ? 'merch' : 'category') + '?nodeId=' + job.node + '&brandId=' + bid + '&offset=' + offset;
     for (let a = 0; a < 4; a++) {
       if (ctl.stop) throw new Error('stopped');
       try {
@@ -135,9 +150,11 @@
         if (!r.ok || r.status === 204 || (r.headers.get('content-type') || '').indexOf('json') < 0) {
           return pageResult([], false, classifyFetchError(r.status, r.headers.get('content-type') || ''));
         }
+        if (!hasResponseScope(r, url)) return pageResult([], false, UNSCOPED_RESULTS);
         const data = await r.json();
-        const items = extract(data, job.g.name + ' › ' + job.name);
-        const meta = (data?.response || data)?.data?.metadata;
+        const tez = (data?.response || data)?.data;
+        const items = extract(job.kind === 'cat' ? tez?.widgets?.flatMap(widget => widget.data?.products || []) : data, job.g.name + ' › ' + job.name);
+        const meta = tez?.metadata;
         const next = Number(meta?.nextOffset);
         const nextOffset = Number.isSafeInteger(next) && next > offset ? next : undefined;
         const more = meta?.hasMoreWidgets ?? (nextOffset !== undefined || (job.kind === 'cat' ? items.length > 0 : items.length >= 10));
@@ -151,11 +168,10 @@
     return pageResult([], false, 'Could not read deal data from Amazon. Check your connection and try again.');
   }
   function buildSearchUrl(job, page, bid) {
-    const scope = 'n:' + TEZ_SRS_NODE + (job.high ? ',p_n_pct-off-with-tax:' + HIGH_DISCOUNT_NODE : '') + (job.price ? ',p_36:' + job.price : '');
-    const params = new URLSearchParams({ i: 'amazontez', srs: TEZ_SRS_NODE, bbn: TEZ_SRS_NODE, rh: scope, s: job.sort || 'pct-off-with-tax' });
-    if (job.q) params.set('k', job.q);
-    if (bid) params.set('almBrandId', bid);
-    return 'https://www.amazon.in/s?' + params + '&dc&page=' + page;
+    const scope = 'n%3A' + TEZ_SRS_NODE + (job.high ? '%2Cp_n_pct-off-with-tax%3A' + HIGH_DISCOUNT_NODE : '') + (job.price ? '%2Cp_36%3A' + job.price : '');
+    const keyword = job.q ? '&k=' + encodeURIComponent(job.q) : '';
+    return 'https://www.amazon.in/s?i=amazontez&srs=' + TEZ_SRS_NODE + '&bbn=' + TEZ_SRS_NODE
+      + keyword + '&rh=' + scope + '&s=' + (job.sort || 'pct-off-with-tax') + '&almBrandId=' + encodeURIComponent(bid) + '&dc&page=' + page;
   }
   function hasNextSearchPage(doc, targetPage, totalCards) {
     if (doc.querySelector('.s-pagination-next.s-pagination-disabled, [aria-disabled="true"].s-pagination-next, li.a-last.a-disabled')) return false;
@@ -170,9 +186,10 @@
     ) || totalCards >= 12;
   }
   async function fetchSearchPage(job, page, ctl, bid) {
+    const url = buildSearchUrl(job, page, bid);
     for (let a = 0; a < 4 && !ctl.stop; a++) {
       try {
-        const r = await W.fetch(buildSearchUrl(job, page, bid), { credentials: 'include' });
+        const r = await W.fetch(url, { credentials: 'include' });
         if (r.status === 503 && /do not support your session or client/i.test(await r.text())) {
           return pageResult([], false, classifyFetchError(r.status, ''));
         }
@@ -184,12 +201,9 @@
           if (r.status === 429) ctl.limited = true;
           return pageResult([], false, classifyFetchError(r.status, ''));
         }
-        const html = await r.text();
-        const { items, error } = extractFromSearchHtml(html, job.name);
+        if (!hasResponseScope(r, url)) return pageResult([], false, UNSCOPED_RESULTS);
+        const { items, error, doc, cards } = extractFromSearchHtml(await r.text(), job.name);
         if (error) return pageResult(items, false, error);
-        const doc = new DOMParser().parseFromString(html, 'text/html');
-        const searchCards = doc.querySelectorAll('div[data-asin]:not([data-asin=""])[data-component-type="s-search-result"]');
-        const cards = Array.from(searchCards.length ? searchCards : doc.querySelectorAll('div[data-asin]:not([data-asin=""])'), el => el.getAttribute('data-asin'));
         return Object.assign(pageResult(items, hasNextSearchPage(doc, page + 1, cards.length)), { cards });
       } catch (e) { if (a < 3) await sleep(700 * (a + 1)); }
     }
@@ -218,48 +232,38 @@
     fetchPage,
     locCheck: () => brandId() ? true : null,
     locUI: (st, e) => `<label class="row" style="margin-bottom:8px"><span>Brand ID</span><input class="fld" style="width:150px" data-in="brandId" placeholder="auto-detect" value="${e(st.brandId)}"></label>`,
-    locInput: (k, v) => { if (k === 'brandId') { store.brandId = v.trim().slice(0, 64); save(); return true; } return false; }
+    locInput: (k, v) => { if (k === 'brandId') { store.brandId = v.trim().slice(0, 64); try { if (store.brandId) sessionStorage.setItem('__aznowBrandId', store.brandId); else sessionStorage.removeItem('__aznowBrandId'); } catch (e) { /* storage unavailable */ } save(); return true; } return false; }
   };
   // ── Fallback: Amazon Now global search page (/s?i=amazontez) as HTML ──────────
-  // Selectors mirror the Nov 2026 audit: any div[data-asin] counts (Amazon sometimes
-  // drops data-component-type), sponsored cards are skipped, prices come from
-  // data-csa-c-price-to-pay / strike-through with .a-offscreen fallbacks.
-  // Regex-based (no DOMParser) so the same code runs in the browser and in node tests.
   function extractFromSearchHtml(html, cat) {
     const low = String(html || '').toLowerCase();
     if (low.indexOf('service unavailable') !== -1 || low.indexOf('rush hour') !== -1) return { items: [], error: 'Amazon returned a 503 Service Unavailable / rush-hour error page instead of search results. Wait a few minutes and retry from a normal browser tab.' };
     if (low.indexOf('robot check') !== -1 || low.indexOf('enter the characters you see') !== -1 || low.indexOf('automated access') !== -1) return { items: [], error: 'Amazon showed a robot / CAPTCHA check instead of search results. Open amazon.in normally, complete the check, then retry the search.' };
-    const dec = t => String(t || '').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').trim();
-    const num = t => { if (t == null) return 0; const m = String(t).replace(/,/g, '').match(/\d+(\.\d+)?/); return m ? +m[0] : 0; };
+    const num = t => {
+      const m = String(t || '').match(/\d+(?:,\d+)*(?:\.\d+)?/);
+      return m ? Number(m[0].replace(/,/g, '')) : null;
+    };
     const out = [], seen = new Set();
-    const source = String(html || '');
-    const parts = source.split(/(<div\b[^>]*\bdata-asin=["']([A-Za-z0-9]{10})["'][^>]*>)/i);
-    for (let i = 1; i < parts.length; i += 3) {
-      const [opening, asin, seg] = parts.slice(i, i + 3);
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const searchCards = doc.querySelectorAll('div[data-asin]:not([data-asin=""])[data-component-type="s-search-result"]');
+    const cards = searchCards.length ? searchCards : doc.querySelectorAll('div[data-asin]:not([data-asin=""])');
+    for (const card of cards) {
+      const asin = card.getAttribute('data-asin');
       if (seen.has(asin)) continue;
-      if (/puis-sponsored-label-text|sp-sponsored-result/.test(opening + seg.slice(0, 6000))) continue;
-      const tm = seg.match(/<h2\b[^>]*>([\s\S]*?)<\/h2>/i) || seg.match(/<([\w-]+)\b[^>]*\bdata-cy=["']title-recipe["'][^>]*>([\s\S]*?)<\/\1>/i);
-      const title = tm ? dec(tm.at(-1).replace(/<[^>]*>/g, '')) : '';
+      if (card.getAttribute('data-component-type') === 'sp-sponsored-result' || card.querySelector('.puis-sponsored-label-text, [data-component-type="sp-sponsored-result"]')) continue;
+      const title = card.querySelector('h2 span, h2 a span, h2, [data-cy="title-recipe"]')?.textContent.trim();
       if (!title) continue;
-      let sell = num((seg.match(/data-csa-c-price-to-pay="([^"]+)"/) || [])[1]);
-      let mrp = num((seg.match(/data-csa-c-strike-through-price="([^"]+)"/) || [])[1]);
-      const sm = seg.match(/data-a-strike[\s\S]{0,500}?<span class="a-offscreen">([^<]+)<\/span>/);
-      if (!mrp && sm) mrp = num(sm[1]);
-      if (!sell) {
-        const off = [...seg.matchAll(/<span class="a-offscreen">[^<]*?([\d,]+(?:\.\d+)?)[^<]*<\/span>/g)].map(m => num(m[1])).filter(n => n > 0);
-        if (off.length) sell = off[0];
-        if (!mrp && off.length > 1) mrp = off[1];
-      }
-      if (!sell) continue;
-      if (!mrp || mrp < sell) mrp = sell;
+      const offer = card.querySelector('[data-csa-c-price-to-pay][data-csa-c-strike-through-price]') || card.querySelector('[data-csa-c-price-to-pay]');
+      const sell = num(offer?.getAttribute('data-csa-c-price-to-pay')) ?? num(card.querySelector('.a-price:not([data-a-strike]) .a-offscreen')?.textContent);
+      if (sell === null) continue;
+      const mrp = num(offer?.getAttribute('data-csa-c-strike-through-price')) ?? num(card.querySelector('.a-price[data-a-strike] .a-offscreen')?.textContent) ?? sell;
       let disc = mrp > sell ? Math.round((mrp - sell) / mrp * 100) : 0;
-      if (!disc) { const dm = seg.match(/\((\d+)%\s*off\)/i); if (dm) disc = parseInt(dm[1], 10); }
-      const im = seg.match(/<img[^>]*class="[^"]*s-image[^"]*"[^>]*src="([^"]+)"/) || seg.match(/<img[^>]+src="([^"]+)"/);
-      const img = im ? im[1] : '';
+      if (!disc) disc = Number(card.textContent.match(/\((\d+)%\s*off\)/i)?.[1] || 0);
+      const img = card.querySelector('img.s-image')?.getAttribute('src') || '';
       seen.add(asin);
       out.push({ id: asin, title, brand: guessBrand(title), price: sell, mrp, disc, save: mrp - sell, img, url: 'https://www.amazon.in/dp/' + asin, inStock: true, cat });
     }
-    return { items: out, error: null };
+    return { items: out, error: null, doc, cards: Array.from(cards, card => card.getAttribute('data-asin')) };
   }
   // ── Built-in self-test (sidebar button + api.runSelfTest) ───────────────────
   // Pure: runs the parser over embedded fixtures and the error classifier, returns
@@ -278,7 +282,7 @@
     const got = extract(tez, 'Self-test');
     checks.push({ name: 'tez parser: 5 valid items extracted, item without ASIN skipped', pass: got.length === 5 && got[0].disc === 50 && got[1].price === 299 });
     checks.push({ name: 'tez parser: highest-discount shapes keep their discount (string prices 50%, max-only prices 90%, string MRP 90%, fraction savings 90%)', pass: got[1].disc === 50 && got[2].disc === 90 && got[3].disc === 90 && got[4].disc === 90 });
-    const html = '<div data-asin="B0SELF0011" data-component-type="s-search-result"><h2><a><span>Test Diya Set</span></a></h2><span data-csa-c-price-to-pay="99" data-csa-c-strike-through-price="329"></span><img class="s-image" src="https://example.com/d.jpg"></div>'
+    const html = '<div data-asin="B0SELF0011"><h2><a><span>Test Diya Set</span></a></h2><span data-csa-c-price-to-pay="99" data-csa-c-strike-through-price="329"></span><img class="s-image" src="https://example.com/d.jpg"></div>'
       + '<div data-asin="B0SELF0012"><h2><a><span>Sponsored Diya</span></a></h2><span class="puis-sponsored-label-text">Sponsored</span><span data-csa-c-price-to-pay="10" data-csa-c-strike-through-price="20"></span></div>'
       + '<div data-asin="B0SELF0013"><h2><a><span>Test Lights Pack</span></a></h2><span class="a-price"><span class="a-offscreen">₹149</span></span><span class="a-price" data-a-strike><span class="a-offscreen">₹499</span></span></div>';
     const fb = extractFromSearchHtml(html, 'Self-test');
