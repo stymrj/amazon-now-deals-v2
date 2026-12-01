@@ -6,11 +6,11 @@ A lightweight, powerful browser bookmarklet that extracts and displays top deals
 
 ## ✨ Features
 
-- **Top discounts**: Searches the Amazon Now 70%+ refiner, includes the reference tool's under-₹50 search, and scans the uncapped store search and every aisle. It follows Amazon's pages until the source ends, repeats, or returns an error. Results are ranked by discount and deduplicated across sources.
+- **Top discounts**: Uses Amazon Now's discount-sorted searches with supported discount and price refinements. Stops at the end, on a repeated page or an error, or when the best discount on a nonempty page falls below the scan minimum. **Deep scan** checks only selected categories; select all for the 98-aisle sweep. Up to four requests run in parallel with rate-limit backoff.
 - **Scan details**: Expand the line above the cards for page counts, parsed and unique product counts, and each source's stop reason. If filters hide products, use **Reset filters**. Use **Show more** to see the next group of cards.
 - **Keyword and category scans**: Submit a keyword to fetch results from Amazon Now, or scan the categories you select.
 - **Multi-select filters**: Combine discount bands, price bands and available categories. Filter the current results by title or brand as you type.
-- **Compact, responsive deals grid**: Green discount badges, live counts, alternate sorting in **All deals**, and links to each product.
+- **Compact, responsive deals grid**: Green discount badges, progressive cards and counts, persistent sorting in every results tab, and links to each product.
 - **Safe & Private**: Runs directly in your browser using your active Amazon session. No credentials or personal data are stored or transmitted elsewhere.
 
 ---
@@ -63,8 +63,8 @@ javascript:(function(){var s=document.createElement('script');s.src='https://cdn
    - **On Mobile Chrome**: Tap the address bar, type `Amazon Deals`, and tap the bookmark result with the ⭐ star icon.
    - **On Mobile Safari**: Open your bookmarks menu and tap `⚡ Amazon Deals`.
 
-3. Click **Fetch top discounts** to search the store without a fixed price cap. To browse selected aisles, use **Scan categories**. For a keyword search against Amazon Now, type the keyword in the search field and press Enter or the adjacent submit button.
-4. Choose multiple discount or price bands to narrow the results. **Best deals** keeps the highest percentage discounts first.
+3. Choose **Top discounts** or **Deep scan**, optionally combine discount and price bands, and press **Scan**. The default is 50% off and highest discount first. To run a keyword scan, enter the keyword in the search field and submit it to open its scan setup.
+4. Use **Edit filters** to run another scan with different choices. The Sort dropdown is available in **Best deals**, **All deals**, and **Saved**.
 
 If Amazon returns HTTP 503 or reports an unsupported session, open Amazon Now normally and verify that products are available for your signed-in delivery location. The bookmarklet cannot fetch stock Amazon does not expose to that session.
 
