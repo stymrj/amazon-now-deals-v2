@@ -1,153 +1,104 @@
-# ⚡ Amazon Now Deals Explorer
+<div align="center">
+  <img src="docs/logo.svg" width="72" height="72" alt="" />
+  <h1>Amazon Now Deals</h1>
+  <p><strong>Find the biggest discounts in your Amazon Now delivery area.</strong></p>
+  <p>A browser bookmarklet with price filters, unit comparisons, saved deals, and a shopping list.</p>
+</div>
 
-A lightweight, powerful browser bookmarklet that extracts and displays top deals on **Amazon Now (Tez)** sorted by the highest discount percentage in a clean, responsive product card grid.
+<p align="center">
+  <img alt="Version 2.4.1" src="https://img.shields.io/badge/version-2.4.1-087448" />
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/github/license/stymrj/amazon-now-deals-v2" /></a>
+  <a href="https://github.com/stymrj/amazon-now-deals-v2/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/stymrj/amazon-now-deals-v2" /></a>
+  <a href="https://github.com/stymrj/amazon-now-deals-v2/commits/main/"><img alt="Last commit" src="https://img.shields.io/github/last-commit/stymrj/amazon-now-deals-v2" /></a>
+</p>
 
----
+<p align="center">
+  <a href="https://satyamraj.in/Amazon-Now-Deals/#install"><strong>Open installer</strong></a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#how-scanning-works">How scanning works</a> ·
+  <a href="#faq--troubleshooting">Troubleshooting</a>
+</p>
 
-## ✨ Features
+## Preview
 
-- **Top discounts**: Uses Amazon Now's discount-sorted searches with supported discount and price refinements. Stops at the end, on a repeated page or an error, or when the best discount on a nonempty page falls below the scan minimum. **Deep scan** checks only selected categories; select all for the 98-aisle sweep. Up to four requests run in parallel with rate-limit backoff.
-- **Scan details**: Expand the line above the cards for page counts, parsed and unique product counts, and each source's stop reason. If filters hide products, use **Reset filters**. Use **Show more** to see the next group of cards.
-- **Keyword and category scans**: Submit a keyword to fetch results from Amazon Now, or scan the categories you select.
-- **Multi-select filters**: Combine discount bands, price bands and available categories. Filter the current results by title or brand as you type.
-- **Compact, responsive deals grid**: Green discount badges, progressive cards and counts, persistent sorting in every results tab, and links to each product.
-- **Safe & Private**: Runs directly in your browser using your active Amazon session. No credentials or personal data are stored or transmitted elsewhere.
+<p align="center">
+  <img src="docs/desktop.png" width="67%" alt="Light-mode desktop results grid with discount, price and brand filters" />
+  <img src="docs/mobile.png" width="24%" alt="Light-mode mobile results with Scan, Filters and Sort in the bottom bar" />
+</p>
 
----
+> Screenshots use sample deals. Live prices and availability depend on your delivery location.
 
-## 🚀 Installation & Setup
+## Features
 
-Choose your device below for easy step-by-step setup:
+| Find deals | Compare and save |
+| --- | --- |
+| **Scan what you want.** Search Amazon Now by keyword, run Top discounts, or scan selected categories. | **Compare packs.** Sort by discount, rupees saved, price, or unit price for kg, litre, and piece. |
+| **Set filters first.** Combine discount bands, price bands, categories, and brands; refine results without rescanning. | **Track prices.** Save products and see price drops, lowest-seen prices, and local price history when enough readings exist. |
+| **See progress.** Results appear as pages arrive, and Scan details explains what each source returned and why it stopped. | **Plan a shop.** Keep quantities and totals in your shopping list, or export deals as CSV, JSON, or text. |
+| **Use desktop or mobile.** Grid and list views, a mobile action bar, and light mode by default. Toggle dark mode in Tools. | **Get optional Telegram alerts.** Send new deals and price drops from your browser. The token is kept in memory for the current session only. |
 
-### 💻 On PC / Mac (Chrome, Edge, Brave, Safari, Firefox)
-1. Show your Bookmarks bar (`Ctrl + Shift + B` on Windows or `Cmd + Shift + B` on Mac).
-2. Right-click the bookmarks bar and click **"Add page..."** or **"Add bookmark"**.
-3. Set the **Name** to: `⚡ Amazon Deals`
-4. In the **URL / Address** field, copy and paste this code:
-```javascript
-javascript:(function(){var s=document.createElement('script');s.src='https://cdn.jsdelivr.net/gh/stymrj/amazon-now-deals-v2@main/amazon-now-deals.js?t='+Date.now();document.body.appendChild(s);})();
-```
-5. Click **Save**.
+## Install
 
----
+| Option | Open | What to do |
+| --- | --- | --- |
+| **Desktop bookmarklet** | [Installer](https://satyamraj.in/Amazon-Now-Deals/#install) · [Full bookmarklet text](https://satyamraj.in/Amazon-Now-Deals/dist/bookmarklet.txt) | Drag **Amazon Now Deals** onto your bookmarks bar. |
+| **Mobile loader** | [Installer](https://satyamraj.in/Amazon-Now-Deals/#install) · [Copyable loader](https://satyamraj.in/Amazon-Now-Deals/dist/loader.txt) | Tap **Copy mobile loader**, then paste it into a bookmark’s **URL** field. |
+| **Userscript** | [Install userscript](https://satyamraj.in/Amazon-Now-Deals/dist/amazon-now-deals.user.js) | Open with Tampermonkey or Violentmonkey and confirm installation. |
 
-### 📱 On Mobile (Android / iPhone)
+This repository is the CDN bookmarklet source. To use this version instead of the hosted installer, copy the single line in [`loader-bookmarklet.txt`](loader-bookmarklet.txt) into a bookmark’s **URL** field. It loads [the script from jsDelivr](https://cdn.jsdelivr.net/gh/stymrj/amazon-now-deals-v2@main/amazon-now-deals.js). The installer and userscript links above serve the companion [hosted build](https://github.com/stymrj/Amazon-Now-Deals).
 
-#### **Google Chrome (Android / iOS)**:
-1. Bookmark any webpage you are currently on by tapping the **Three dots (⋮)** > **Star (⭐)**.
-2. Tap **Edit** (or go to **Bookmarks** > find the bookmark > tap **⋮** > **Edit**).
-3. Change the **Name** to: `⚡ Amazon Deals`
-4. Delete the URL and paste the script code from above into the **URL** field.
-5. Tap the back arrow to save.
+## Quick start
 
-#### **Safari (iPhone / iPad)**:
-1. Bookmark this page or any webpage (tap the **Share icon** > **Add Bookmark** > **Save**).
-2. Open your bookmarks list (tap the **Book icon**), tap **Edit** at the bottom.
-3. Tap the bookmark you just created:
-   - Change the name to `⚡ Amazon Deals`.
-   - Clear the URL and paste the script code from above.
-4. Tap **Done**.
+1. **Open [Amazon Now](https://www.amazon.in/tez/browse/home) in your browser**, sign in, and set your delivery address. On mobile, paste the URL into the address bar if a link opens the Amazon app instead.
+2. **Run Amazon Now Deals on that tab.** On desktop, click the bookmark. On Chrome mobile, type its name in the address bar and pick the starred bookmark suggestion. On Safari mobile, open the Bookmarks menu and tap it. If you installed the userscript, use the **Deals** button if the panel isn’t already open.
+3. **Choose a preset or your own filters**, pick a sort, then press **Scan**. On mobile, **Filters** and **Sort** live in the bottom bar. On desktop, look above the results.
+4. **Refine or rescan.** Select **Edit filters** to reopen scan setup, **Reset filters** if filters hide too much, or **Show more** after the first 120 matching cards. To look for a particular product, submit a query in the header; typing alone filters the current results.
 
----
+Keyboard shortcuts: <kbd>/</kbd> search, <kbd>S</kbd> scan setup or stop, <kbd>Esc</kbd> close.
 
-## 📖 How to Use
+## How scanning works
 
-1. Open your web browser (Chrome, Safari, Edge, Brave, etc.) and go to:
-   ```
-   https://www.amazon.in/tez/browse/home
-   ```
-   > 📱 **Note for Mobile Users**: Copy the link above and paste it directly into your mobile browser's address bar. Do not tap it as a clickable link, as your phone may open the Amazon mobile app instead of the web browser.
+| Mode | Where it looks | When to use it |
+| --- | --- | --- |
+| **Top discounts** | Amazon Now’s scoped search, with supported price and discount refinements. Each source stops at 20 pages, when a discount-sorted page falls entirely below the selected minimum, or when pagination ends or repeats. | Start here for a quick scan. **Grocery steals** (70%+ under ₹50) is the default preset for a new setup; **Biggest discounts** (80%+) and **Wider search** (50%+ at any price) offer alternatives. |
+| **Deep scan** | Only the Amazon Now aisles you select (up to 98). Category pagination uses the available cursors; price and discount filtering happens locally. | Search particular categories or cover more of the catalogue. Aisle pages are not ordered by discount, so this mode does not stop early based on the discounts on one page. |
 
-2. Run the bookmarklet:
-   - **On PC**: Click `⚡ Amazon Deals` on your bookmarks bar.
-   - **On Mobile Chrome**: Tap the address bar, type `Amazon Deals`, and tap the bookmark result with the ⭐ star icon.
-   - **On Mobile Safari**: Open your bookmarks menu and tap `⚡ Amazon Deals`.
+Scans run up to four requests in parallel and back off when Amazon rate-limits requests. **Scan details** shows pages, parsed and kept counts, and why each source stopped. A scoped search can show **Unverified** results if Amazon omits its product-level markers; check the item on Amazon Now before buying. The browser tool uses your signed-in Amazon session and keeps your preferences, list, and history in your browser.
 
-3. Choose **Top discounts** or **Deep scan**, optionally combine discount and price bands, and press **Scan**. The default is 50% off and highest discount first. To run a keyword scan, enter the keyword in the search field and submit it to open its scan setup.
-4. Use **Edit filters** to run another scan with different choices. The Sort dropdown is available in **Best deals**, **All deals**, and **Saved**.
+## Telegram alerts
 
-If Amazon returns HTTP 503 or reports an unsupported session, open Amazon Now normally and verify that products are available for your signed-in delivery location. The bookmarklet cannot fetch stock Amazon does not expose to that session.
+**From the browser:** create a bot with [@BotFather](https://t.me/BotFather), open the bot chat and press **Start**, then get your chat ID. In the panel, open **Telegram** (in **Tools** on mobile), enter your token and chat ID, run **Send test**, and enable alerts. Deals are sent again only if they get cheaper. The userscript can send alerts if the store blocks direct requests from the bookmarklet.
 
----
+**Python scanner:** The optional [bot](bot/) monitors high-yield categories, follows their pagination, and sends Telegram alerts. The defaults are five workers and a 70% minimum; identical-price deals have a seven-day cooldown, and lower prices may alert sooner. Entries not seen for 30 days are pruned from the posted-deal cache.
 
-## Troubleshooting a scan
+1. Install dependencies with `pip install -r bot/requirements.txt`.
+2. Copy [`.env.example`](.env.example) to `.env`. Set `AMAZON_COOKIE` and `AMAZON_BRAND_ID` for your delivery area; add `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` for live alerts. Keep these values private.
+3. Preview with `python -m bot.main --dry-run`; send alerts with `python -m bot.main`. Use `--min-discount 60` to override the minimum for a run.
 
-- Start with **70%+ under ₹50 (grocery steals)**, the default for an unconfigured Quick scan. It makes one store-scoped search with Amazon's 70% and price refiners. Choose **80%+ off** or **50%+ · Any price** to broaden your scan; you can also combine your own bands.
-- Quick scans stop each source at 20 pages or when a discount-sorted page is entirely below your minimum. **Scan details** shows why each source stopped. **Deep scan** keeps its category coverage: aisle pages aren't sorted by discount, so skipping their later pages could miss a deal.
-- The status stays visible after a scan finishes or is stopped. The first 120 matching deals render initially; use **Show more** for the next batch. If the brand dropdown doesn't list the brand you want, try **Find a brand**.
+For the public Node.js bot and scheduled GitHub Actions setup, see the [companion repo’s guide](https://github.com/stymrj/Amazon-Now-Deals/blob/main/docs/telegram.md).
 
-- Check the **version badge** in the panel header. If an older hosted bookmark only toggles the panel, replace it with the latest mobile loader from the install page.
-- Run a scan and open **Tools → Copy debug report** to inspect the request statuses, counts, active filters, detected Brand ID, and delivery pincode. The report redacts search terms and keeps only the tag structure of the beginning of an empty HTML response. Review the report before sharing it.
-- If Amazon's scoped search results have no verifiable Amazon Now cards, the panel may show unverified matches with a warning. Try **Deep scan** to get verified Amazon Now category results. The tool does not infer an outlet name from your pincode.
+## FAQ & troubleshooting
 
-## 📂 Repository Structure
+| Question | What to try |
+| --- | --- |
+| **Why am I seeing an old layout?** | Reload the Amazon Now tab and run the bookmark again. Check the **version and commit badge** in the header. If an older hosted bookmark only toggles the old panel, replace it with the current loader from the installer. |
+| **How do I change delivery location?** | Click **Delivering to …** or **Set location** in the panel header. If Amazon’s picker isn’t available, use the address link. Reopen the panel and rescan for the new location. If the Brand ID is missing, reload Amazon Now or enter the correct ID in **Tools**. The tool does not infer an outlet name from a pincode. |
+| **Why are there zero deals or a 503?** | Confirm Amazon Now shows stock in the same browser tab with your signed-in account and delivery address. Complete any verification and retry. Try **Reset filters**, a wider preset, or **Deep scan** if scoped search results are unverified. |
+| **What should I send in a bug report?** | Include the build badge and **Scan details**. **Tools → Copy debug report** gives request status, counts, and active filters, and may include your delivery pincode and Brand ID. It redacts search terms and keeps only the tag structure of the empty HTML preview. Review it before sharing. Never share your cookies or Telegram token. |
+| **Can I rely on the displayed prices or stock?** | No. Amazon’s endpoints are undocumented and can change. Confirm price, availability, and delivery in Amazon Now before buying. |
 
-- [`bot/`](bot/) - Automated Telegram deals bot (Python) with concurrent category workers, cache deduplication, and price-drop tracking.
-- [`amazon-now-deals.js`](amazon-now-deals.js) - Full, readable, and documented developer source code for browser bookmarklet.
-- [`loader-bookmarklet.txt`](loader-bookmarklet.txt) - 1-line bookmarklet loader template.
-- [`.env.example`](.env.example) - Template environment file for the Telegram bot.
-- [`README.md`](README.md) - Project documentation.
+## Contributing
 
----
+Issues and focused pull requests are welcome. Include reproduction steps or a sanitized fixture when changing Amazon parsing or scan behavior. **Tools → Self-test** runs the browser parser checks without fetching live stock.
 
-## 🤖 Automated Telegram Deals Bot (Python)
+The standalone browser script is [`amazon-now-deals.js`](amazon-now-deals.js); edit its `GROUPS` table to adjust category coverage. Browser regressions use offline [fixtures](fixtures/):
 
-An automated background scanner built to monitor top deals across high-yield Amazon Now categories and alert to a Telegram channel/chat.
-
-### ✨ Bot Features
-- **Concurrent Category Workers**: 5 worker threads scanning high-deal categories in parallel.
-- **Full Offset Pagination**: Traverses all widget batches per category to find deep discounts.
-- **Weekly Deduplication & Cooldown**: Items at the same price alert at most once every 7 days.
-- **Instant Price Drop Alerts**: If a product's price drops further, alerts immediately regardless of cooldown.
-- **30-Day Cache Auto-Pruning**: Keeps `data/posted_deals.json` compact and clean.
-
-### 🚀 Bot Setup & Usage
-
-1. **Install Requirements**:
-   ```bash
-   pip install -r bot/requirements.txt
-   ```
-
-2. **Configure `.env`**:
-   Copy `.env.example` to `.env`:
-   ```env
-   TELEGRAM_BOT_TOKEN=your_bot_token_here
-   TELEGRAM_CHAT_ID=your_chat_id_here
-   AMAZON_COOKIE=your_amazon_session_cookie_here
-   AMAZON_BRAND_ID=your_brand_id_here
-   MIN_DISCOUNT=70
-   MAX_WORKERS=5
-   ```
-
-3. **Run the Bot**:
-   - **Dry Run (Test scraping without sending Telegram messages)**:
-     ```bash
-     python -m bot.main --dry-run
-     ```
-   - **Live Alerting Run**:
-     ```bash
-     python -m bot.main
-     ```
-   - **Custom Discount Threshold**:
-     ```bash
-     python -m bot.main --min-discount 60
-     ```
-
----
-
-## 🛠️ Adding / Customizing Categories
-
-To add or modify categories, edit the `categoriesRaw` string in [`amazon-now-deals.js`](amazon-now-deals.js):
-
-```javascript
-// Format: "Group Name~Subcategory Name,NodeId;Subcategory2,NodeId2|Group2~..."
-var categoriesRaw =
-  'Grocery~Atta Dal Rice,204870002031;Tea Coffee,204924535031|' +
-  'Snacks & Bev.~Beverages,204924538031;Chips & Namkeen,215540425031';
+```sh
+node test-results-tab.js
 ```
 
----
+## License
 
-## 📄 License
+[MIT](LICENSE). The fetch layer adapts MIT-licensed code; see the source and license for attribution. This is an independent project and is **not affiliated with or endorsed by Amazon**.
 
-MIT License. Free to use, modify, and distribute.
+Made by [Satyam Raj](https://www.linkedin.com/in/satyamraj1).
