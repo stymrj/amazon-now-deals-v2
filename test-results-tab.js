@@ -332,6 +332,14 @@ function renderCards(products) {
 
   const storeCode = src.slice(src.indexOf('  const defaults ='), src.indexOf('  store.groups ='));
   const clickCode = src.slice(src.indexOf("  root.addEventListener('click'"), src.indexOf("  document.addEventListener('keydown'"));
+  const shoppingListClicks = {};
+  const opened = [];
+  const cachedURL = 'https://www.amazon.in/dp/B0CACHE001';
+  new Function('S', 'store', 'root', 'window', grabFn('listProduct') + clickCode)(
+    { products: new Map() }, { list: { cached: 1 }, _cache: { cached: { url: cachedURL } } },
+    { addEventListener: (name, fn) => { shoppingListClicks[name] = fn; } }, { open: url => opened.push(url) });
+  shoppingListClicks.click({ target: { closest: () => ({ dataset: { act: 'openlinks' } }) } });
+  check('Open all resolves a cached shopping-list product with no current scan', opened.join() === cachedURL);
   const pricePanel = new Function('S', 'P', 'KEY', 'localStorage', 'root', 'render', '$inr',
     storeCode + src.slice(filterStart, filterEnd) + eventCode + clickCode + '\nreturn filtered;');
   let savedSettings = JSON.stringify({ minDisc: 0, maxPrice: 75 });
