@@ -230,6 +230,15 @@ function renderCards(products) {
     && mixedResults.includes(noData) && mixedResults.split(refused).length === 2 && mixedResults.split(noData).length === 2);
 
   console.log('== 6. numeric limits and scan depth keep the active control in place ==');
+  const tgStorage = { tg: { token: 'old-fixture', chat: '123' } };
+  let persistedTg;
+  const tgInit = src.slice(src.indexOf('  // ───────────────────────── Telegram alerts'), src.indexOf('  async function tgSend('));
+  const tgInput = src.slice(src.indexOf("  root.addEventListener('input'"), src.indexOf("  root.addEventListener('change'"));
+  const tgState = new Function('root', 'store', 'P', 'save', tgInit + tgInput + 'return tgReady;')(
+    { addEventListener: (_, handler) => handler({ target: { dataset: { in: 'tgToken' }, value: 'fresh-fixture' } }) },
+    tgStorage, { locInput: () => false }, () => { persistedTg = JSON.stringify(tgStorage); });
+  check('Telegram removes previously stored tokens and uses newly entered tokens only in memory',
+    tgState() && !JSON.stringify(tgStorage).includes('fixture') && !persistedTg?.includes('fixture') && !!persistedTg);
   const handlers = {}, rangeStore = { minDisc: 0, discountBands: [50, 80], tg: { minDisc: 60 } };
   let renders = 0, writes = 0;
   const rangeState = { shown: 120 };

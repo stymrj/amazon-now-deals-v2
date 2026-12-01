@@ -720,7 +720,7 @@ kbd{border:1px solid var(--bd);border-radius:5px;padding:0 5px;font-size:11px;fo
    <li><b>Press Start in your new bot</b><span>So it is allowed to message you.</span></li>
    <li><b>Get your chat ID</b><span>Userinfobot replies with a number: that is your chat ID.</span><a class="tlink" href="https://t.me/userinfobot" target="_blank" rel="noopener">${ic('ext', 14)}Open @userinfobot</a></li>
    <li><b>Paste both here</b>
-    <input class="fld" type="password" data-in="tgToken" placeholder="Bot token" value="${esc(t.token)}" autocomplete="off">
+    <input class="fld" type="password" data-in="tgToken" placeholder="Bot token" value="${esc(tgToken)}" autocomplete="off">
     <input class="fld" data-in="tgChat" placeholder="Chat ID" value="${esc(t.chat)}" autocomplete="off" inputmode="numeric"></li>
   </ol>
   <div class="tgcard ${t.on ? 'on' : ''} stack">
@@ -729,7 +729,7 @@ kbd{border:1px solid var(--bd);border-radius:5px;padding:0 5px;font-size:11px;fo
    <label class="sw"><input type="checkbox" data-in="tgDrops" ${t.drops ? 'checked' : ''}> Any price drop</label>
    <label class="sw"><input type="checkbox" data-in="tgWatch" ${t.watch ? 'checked' : ''}> Saved items that get cheaper</label>
   </div>
-  <p class="note" style="margin-top:12px">Alerts go out after each scan. Each deal is sent once, and again only if it gets cheaper. If the test fails on this store, install the userscript. Your token stays in this browser.</p>
+  <p class="note" style="margin-top:12px">Alerts go out after each scan. Each deal is sent once, and again only if it gets cheaper. The token is not saved; re-enter it after reloading the page. If the test fails on this store, install the userscript.</p>
  </div>
  <div class="pf"><button class="btn ghost" data-act="tgtest">${ic('send', 16)}Send test</button><button class="btn" data-act="tgclose">Done</button></div></div>`;
   }
@@ -922,11 +922,13 @@ kbd{border:1px solid var(--bd);border-radius:5px;padding:0 5px;font-size:11px;fo
   }
 
   // ───────────────────────── Telegram alerts ─────────────────────────
-  store.tg = Object.assign({ on: false, token: '', chat: '', minDisc: 60, drops: true, watch: true }, store.tg || {});
+  let tgToken = '';
+  store.tg = Object.assign({ on: false, chat: '', minDisc: 60, drops: true, watch: true }, store.tg || {});
+  if (Object.hasOwn(store.tg, 'token')) { delete store.tg.token; save(); }
   store.sent = store.sent || {};
-  const tgReady = () => !!(store.tg.token && store.tg.chat);
+  const tgReady = () => !!(tgToken && store.tg.chat);
   async function tgSend(text) {
-    const url = 'https://api.telegram.org/bot' + store.tg.token + '/sendMessage';
+    const url = 'https://api.telegram.org/bot' + tgToken + '/sendMessage';
     // Form encoding keeps this a simple request: a JSON body triggers a CORS preflight that Telegram does not answer.
     const data = new URLSearchParams({ chat_id: store.tg.chat, text, parse_mode: 'HTML', disable_web_page_preview: 'true' }).toString();
     // Userscript: GM_xmlhttpRequest is not limited by the shop's Content-Security-Policy.
@@ -975,7 +977,8 @@ kbd{border:1px solid var(--bd);border-radius:5px;padding:0 5px;font-size:11px;fo
     const k = e.target.dataset && e.target.dataset.in; if (!k) return;
     if (k === 'q') { S.q = e.target.value; reFilter(); return; }
     if (P.locInput(k, e.target.value)) return;
-    if (k === 'tgToken' || k === 'tgChat') { store.tg[k === 'tgToken' ? 'token' : 'chat'] = e.target.value.trim(); save(); return; }
+    if (k === 'tgToken') { tgToken = e.target.value.trim(); return; }
+    if (k === 'tgChat') { store.tg.chat = e.target.value.trim(); save(); return; }
     if (k === 'depth' || k === 'maxPrice') {
       if (e.target.validity?.valid === false) return;
       store[k] = +e.target.value;
