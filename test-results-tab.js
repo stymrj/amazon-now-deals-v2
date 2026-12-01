@@ -14,15 +14,46 @@ function check(name, ok, extra) {
 }
 
 // ---- stub the browser globals the fetch layer touches at load/call time ----
-global.window = { fetch: null };
+global.window = {
+  set fetch(mock) {
+    this.request = async (url, options) => ({ url, ...await mock(url, options) });
+  },
+  get fetch() { return this.request; }
+};
 global.document = { cookie: '', querySelector: () => null, querySelectorAll: () => [], documentElement: { innerHTML: '' } };
 global.location = { hostname: 'www.amazon.in', search: '' };
-global.sessionStorage = { getItem: () => null, setItem: () => {} };
+const session = new Map();
+global.sessionStorage = { getItem: key => session.get(key), setItem: (key, value) => session.set(key, value) };
+function fixtureCard(opening, body) {
+  const attr = (tag, name) => tag?.match(new RegExp('(?:^|\\s)' + name + '=["\']([^"\']*)["\']'))?.[1] ?? null;
+  const text = html => html.replace(/<[^>]*>/g, '');
+  const tags = body.match(/<[\w-]+\b[^>]*>/g) || [];
+  const byAttr = name => tags.find(tag => attr(tag, name) !== null);
+  const textNode = value => value == null ? null : { textContent: text(value) };
+  return {
+    getAttribute: name => attr(opening, name),
+    textContent: text(body),
+    querySelector(selector) {
+      if (selector.startsWith('.puis-sponsored')) return /puis-sponsored-label-text|sp-sponsored-result/.test(body) ? {} : null;
+      if (selector.startsWith('h2')) return textNode(body.match(/<h2\b[^>]*>([\s\S]*?)<\/h2>/)?.[1] || body.match(/data-cy="title-recipe"[^>]*>([^<]+)/)?.[1]);
+      if (selector.startsWith('.a-price')) {
+        const strike = !selector.includes(':not');
+        const prices = [...body.matchAll(/<span class="a-price"([^>]*)>\s*<span class="a-offscreen">([^<]+)/g)];
+        return textNode(prices.find(match => match[1].includes('data-a-strike') === strike)?.[2]);
+      }
+      const tagged = selector === 'img.s-image' ? tags.find(tag => tag.startsWith('<img') && attr(tag, 'class')?.split(' ').includes('s-image'))
+        : selector.includes('][') ? tags.find(tag => attr(tag, 'data-csa-c-price-to-pay') !== null && attr(tag, 'data-csa-c-strike-through-price') !== null)
+          : byAttr('data-csa-c-price-to-pay');
+      return tagged ? { getAttribute: name => attr(tagged, name) } : null;
+    }
+  };
+}
 global.DOMParser = class {
   parseFromString(html) {
+    const cards = [...html.matchAll(/(<div\b[^>]*\bdata-asin=["'][^"']+["'][^>]*>)([\s\S]*?)<\/div>/g)].map(match => fixtureCard(match[1], match[2]));
     return {
       querySelectorAll: selector => selector.startsWith('div[data-asin]')
-        ? [...html.matchAll(/<div\b[^>]*\bdata-asin=["']([^"']+)["']/g)].map(match => ({ getAttribute: () => match[1] }))
+        ? cards.filter(card => !selector.includes('data-component-type') || card.getAttribute('data-component-type') === 's-search-result')
         : [],
       querySelector: selector => {
         const target = selector.match(/page=(\d+)/)?.[1];
@@ -40,7 +71,7 @@ const head = src.slice(src.indexOf('(function () {'), end);
 const delays = [];
 const lib = (setTimeout => eval(head + `
 var store = { brandId: 'TESTBRAND1', lat: '28.61', lon: '77.20', groups: [] };
-return { extract, normalise, price, first, guessBrand, classifyFetchError, pageResult, extractFromSearchHtml, selfTest, toCSV, fetchPage, esc, jobs: P.jobs, allAisles: P.allAisles, searchJobs: P.searchJobs };
+return { extract, normalise, price, first, guessBrand, classifyFetchError, pageResult, extractFromSearchHtml, selfTest, toCSV, fetchPage, esc, jobs: P.jobs, allAisles: P.allAisles, searchJobs: P.searchJobs, store };
 })();`))((fn, ms) => { delays.push(ms); fn(); });
 
 // ---- grab unitOf (+ its UNITS table) from the Filtering section ----
@@ -118,6 +149,35 @@ function renderCards(products) {
 
   console.log('== 5. fetchPage with stubbed fetch: retry, metadata paging, /s fallback ==');
   const kwJob = { kind: 'kw', q: 'diwali', g: { name: 'Snacks (search)' } };
+  const [catJob] = lib.jobs({ groups: ['staples'] });
+  const merchJob = lib.jobs({ groups: ['icecream'] }).find(job => job.merch);
+  const prefix = 'https://www.amazon.in/s?i=amazontez&srs=100147972031&bbn=100147972031';
+  const refiner = '%2Cp_n_pct-off-with-tax%3A27060457031';
+  const suffix = '&almBrandId=PAGEBRAND1&dc&page=2';
+  const cases = [
+    [{ kind: 'top', high: true }, prefix + '&rh=n%3A100147972031' + refiner + '&s=pct-off-with-tax' + suffix],
+    [{ kind: 'top', high: true, price: '0-5000' }, prefix + '&rh=n%3A100147972031' + refiner + '%2Cp_36%3A0-5000&s=pct-off-with-tax' + suffix],
+    [{ kind: 'top', high: true, q: 'sarson saag' }, prefix + '&k=sarson%20saag&rh=n%3A100147972031' + refiner + '&s=pct-off-with-tax' + suffix],
+    [{ kind: 'top', q: 'sarson saag', sort: 'relevanceblender' }, prefix + '&k=sarson%20saag&rh=n%3A100147972031&s=relevanceblender' + suffix],
+    [catJob, 'https://www.amazon.in/tez/browse/category?nodeId=204870009031&brandId=PAGEBRAND1&offset=3'],
+    [merchJob, 'https://www.amazon.in/tez/browse/merch?nodeId=216450600031&brandId=PAGEBRAND1&offset=3']
+  ];
+  const referenceCalls = [];
+  global.location = new URL('https://www.amazon.in/tez/browse/home');
+  global.document.querySelectorAll = () => [{ textContent: '{"almBrandId":"PAGEBRAND1"}' }];
+  global.window.fetch = async (url, options) => { referenceCalls.push([url, options]); return resp({ status: 403 }); };
+  for (const [job] of cases) await lib.fetchPage(job, 2, {}, 3);
+  check('equivalent calls exactly match reference URLs and fetch options with the page Brand ID',
+    JSON.stringify(referenceCalls) === JSON.stringify(cases.map(([, url]) => [url, { credentials: 'include' }])));
+  global.document.querySelectorAll = () => [];
+  const beforeScopedCalls = referenceCalls.length;
+  await lib.fetchPage(cases[0][0], 2, {}, 3);
+  check('page Brand ID is reused from session storage even when no longer in the markup', referenceCalls.at(-1)?.[0] === cases[0][1] && referenceCalls.length === beforeScopedCalls + 1);
+  session.clear();
+  lib.store.brandId = '';
+  const missing = await lib.fetchPage({ kind: 'top' }, 1, {});
+  check('search does not send a request without an Amazon Now Brand ID', missing.length === 0 && /No Brand ID/.test(missing.error) && referenceCalls.length === beforeScopedCalls + 1);
+  lib.store.brandId = 'TESTBRAND1';
   const iceCreamUrls = [];
   global.window.fetch = async url => {
     iceCreamUrls.push(new URL(url).pathname.split('/').pop());
@@ -163,7 +223,7 @@ function renderCards(products) {
   check('category scan increments cursorless offsets by one and follows explicit cursors', offsets.join() === '0,1,8,9', offsets.join());
   scanJobs[0] = kwJob;
   // 5b. tez empty on page 1 -> /s HTML fallback returns cards (sponsored skipped).
-  const html = '<div data-asin="B0FB000001" data-component-type="s-search-result"><h2><a><span>Diwali Diya Set</span></a></h2><span data-csa-c-price-to-pay="99" data-csa-c-strike-through-price="329"></span><img class="s-image" src="https://example.com/d1.jpg"></div>'
+  const html = '<div data-asin="B0FB000001"><h2><a><span>Diwali Diya Set</span></a></h2><span data-csa-c-price-to-pay="99" data-csa-c-strike-through-price="329"></span><img class="s-image" src="https://example.com/d1.jpg"></div>'
     + '<div data-asin="B0FB000002"><h2><a><span>Sponsored Diya</span></a></h2><span class="puis-sponsored-label-text">Sponsored</span><span data-csa-c-price-to-pay="10" data-csa-c-strike-through-price="20"></span></div>'
     + '<div data-asin="B0FB000003"><h2><a><span>Diwali Lights Pack</span></a></h2><span class="a-price"><span class="a-offscreen">₹149</span></span><span class="a-price" data-a-strike><span class="a-offscreen">₹499</span></span></div>';
   global.window.fetch = async url => (String(url).indexOf('/s?i=amazontez') !== -1
@@ -177,6 +237,15 @@ function renderCards(products) {
   check('/s skips ads marked only on the opening tag without dropping organic deals',
     openingTagItems.map(p => p.id).join() === 'B0FB000001,B0FB000003',
     'ASINs: ' + openingTagItems.map(p => p.id).join());
+  const organic = '<div data-asin="B0FB000006" data-component-type="s-search-result"><h2>Scoped Offer</h2><span data-csa-c-price-to-pay="99"></span><span data-csa-c-price-to-pay="9" data-csa-c-strike-through-price="100"></span></div>';
+  const preferred = lib.extractFromSearchHtml(html + organic, 'Test').items;
+  check('/s prefers official result cards and the complete offer element like the reference', preferred.length === 1 && preferred[0].price === 9 && preferred[0].disc === 91);
+  global.window.fetch = async () => ({ ...resp({ ct: 'text/html', text: organic }), url: 'https://www.amazon.in/s?k=mouse' });
+  r = await lib.fetchPage({ kind: 'top' }, 1, {});
+  check('/s rejects an unscoped final response even when it contains valid search cards', r.length === 0 && /outside.*scope/.test(r.error));
+  global.window.fetch = async () => resp({ json: { data: { widgets: [], metadata: { hasMoreWidgets: false }, recommendations: fixture.data.widgets[0].data.products } } });
+  r = await lib.fetchPage(catJob, 1, {});
+  check('category fetch ignores products outside the reference widget list', r.length === 0);
 
   const topUrls = [];
   const nextLink = '<a class="s-pagination-item s-pagination-next" href="?page=2">Next</a>';
