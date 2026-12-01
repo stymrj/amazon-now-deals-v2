@@ -373,8 +373,8 @@
     above500: ['₹500+', 500, Infinity]
   };
   const UNIT_LABELS = { kg: 'Per kg', L: 'Per litre', pc: 'Per piece' };
-  const categoryOf = p => p.cat.split(' › ')[0];
-  const categoriesOf = p => p.categories || [categoryOf(p)];
+  const categoryPathsOf = p => p.categories || [p.cat];
+  const categoriesOf = p => categoryPathsOf(p).map(path => path.split(' › ')[0]);
   const PRESETS = {
     big: ['Save ₹100+', p => p.save >= 100],
     drops: ['Price drops', p => !!p.was],
@@ -435,7 +435,7 @@
       if ((S.favOnly || S.tab === 'saved') && !fav.has(p.id)) return;
       if (S.newOnly && !p.isNew && !p.was) return;
       if (S.preset && !PRESETS[S.preset][1](p)) return;
-      if (q.length) { const t = (p.title + ' ' + (p.brand || '') + ' ' + p.cat).toLowerCase(); if (!q.every(w => t.includes(w))) return; }
+      if (q.length) { const t = [p.title, p.brand, ...categoryPathsOf(p)].join(' ').toLowerCase(); if (!q.every(w => t.includes(w))) return; }
       out.push(p);
     });
     return out.sort(SORTS[effectiveSort()][1]);
@@ -918,8 +918,8 @@ kbd{border:1px solid var(--bd);border-radius:5px;padding:0 5px;font-size:11px;fo
       if (!allowed(p)) continue;
       const existing = S.products.get(p.id);
       if (existing) {
-        const category = categoryOf(p), categories = categoriesOf(existing);
-        if (!categories.includes(category)) existing.categories = [...categories, category];
+        const categories = categoryPathsOf(existing);
+        if (!categories.includes(p.cat)) existing.categories = [...categories, p.cat];
         continue;
       }
       const prev = store.prices[p.id];

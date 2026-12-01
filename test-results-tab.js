@@ -338,6 +338,9 @@ function renderCards(products) {
     ingest([shared]) === 1 && ingest([{ ...shared, cat: 'Featured › Pantry' }]) === 0 && filterState.products.size === 1
     && (filterState.cat = 'Featured', matches() === 'a')
     && refinementUI().includes('aria-label="Category"'));
+  filterState.q = 'featured pantry';
+  check('text search matches a duplicate product’s secondary category and aisle', matches() === 'a');
+  filterState.q = '';
   filterState.cat = '';
   filterState.products = new Map(compareDeals.map(p => [p.id, p]));
   filterSettings.stockOnly = false;
