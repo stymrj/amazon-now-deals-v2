@@ -70,6 +70,12 @@ If Amazon returns HTTP 503 or reports an unsupported session, open Amazon Now no
 
 ---
 
+## Troubleshooting a scan
+
+- Check the **version badge** in the panel header. If an older hosted bookmark only toggles the panel, replace it with the latest mobile loader from the install page.
+- Run a scan and open **Tools → Copy debug report** to inspect the request statuses, counts, active filters, detected Brand ID, and delivery pincode. The report redacts search terms and keeps only the tag structure of the beginning of an empty HTML response. Review the report before sharing it.
+- If Amazon's scoped search results have no verifiable Amazon Now cards, the panel may show unverified matches with a warning. Try **Deep scan** to get verified Amazon Now category results. The tool does not infer an outlet name from your pincode.
+
 ## 📂 Repository Structure
 
 - [`bot/`](bot/) - Automated Telegram deals bot (Python) with concurrent category workers, cache deduplication, and price-drop tracking.
