@@ -1,1826 +1,1168 @@
-/**
- * Amazon Now Deals Explorer (v2 - Hybrid /s Global Filter + Tez Category & Keyword API)
- * FIX 2026-11-06: blank-results fix - relaxed card selector, surface Amazon 503/robot-check
- *   errors in the results tab instead of opening an empty grid.
- *
- * Features:
- * - Global Deals Fetcher: Fetches all items across Amazon Now using server-side discount filters (/s?i=amazontez&srs=100147972031)
- * - Sidebar Discount Pills: 50%, 60%, 70% off (Defaults to 50% off)
- * - Keyword Search API fetcher: Search any keyword via Tez JSON API and filter by chosen discount
- * - Multi-Category Selection: Select up to 3 subcategories per fetch
- * - Zero hardcoded location/headers: Dynamically detects brandId and uses active session cookies
- * - Smart Brand Extraction: Infers brands from titles, product metadata, and dictionary
- * - Results Grid Tab: Filter by brand, category, search, and sort by discount/price
+/*!
+ * PriceDrop Hunter for Amazon Now
+ * Runs in your own browser session as a bookmarklet or userscript.
  */
-
 (function () {
   'use strict';
+  if (window.__ANR__) { window.__ANR__.toggle(); return; }
+  // The page's own window (a userscript sandbox wraps `window`).
+  const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 
-  // Helper: Sleep / delay for rate limiting
-  function esc(s) {
-    return (s || '')
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#39;');
-  }
+  // ───────────────────────── Utils ─────────────────────────
+  const $inr = n => '₹' + Math.round(n).toLocaleString('en-IN');
+  const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const debounce = (f, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => f(...a), ms); }; };
 
-  function parsePrice(str) {
-    if (!str) return null;
-    var m = String(str).match(/\d+(?:,\d+)*(?:\.\d+)?/);
-    if (!m) return null;
-    var val = parseFloat(m[0].replace(/,/g, ''));
-    return isNaN(val) ? null : val;
-  }
+  // Prices arrive as a number, a "₹1,999" string, or an object keyed amount /
+  // value / max / text (per-unit {max, min} shapes carry the selling price in
+  // .max, falling back to .min). Read every key instead of only .amount: a
+  // price read as 0 either drops the item outright (no selling price) or
+  // flattens its MRP to the selling price, which computes disc 0 and the
+  // min-discount filter then silently drops a genuine 85–95% off item.
+  const price = v => { if (v == null) return 0; if (typeof v === 'number') return v; if (typeof v === 'object') { for (const k of ['amount', 'value', 'max', 'text', 'defaultValue']) { const p = price(v[k]); if (p > 0) return p; } if (v.min != null) { const p = price(v.min); if (p > 0) return p; } return 0; } const m = String(v).replace(/,/g, '').match(/\d+(\.\d+)?/); return m ? +m[0] : 0; };
+  // Savings percent: whole numbers ("90", 85.5) are the norm; a 0–1 fraction
+  // (0.9 = 90%) is read as a fraction so it cannot zero out a discount the
+  // prices themselves prove. Returns NaN for anything unparseable, so the
+  // caller falls back to computing the discount from MRP and selling price.
+  const pctOf = v => { const n = parseFloat(String(v).replace(/,/g, '').replace(/%$/, '')); if (!Number.isFinite(n)) return NaN; return Math.round(n > 0 && n < 1 ? n * 100 : n); };
+  const guessBrand = t => (String(t).trim().split(/\s+/)[0] || '').replace(/[^\w&'-]/g, '');
+  const EXCLUDED = [];
+  const allowed = p => { const t = p.title.toLowerCase(); return !EXCLUDED.some(k => t.includes(k)); };
+  const KWG = (id, name, kws) => ({ id, name, subs: kws.map(k => [k, k[0].toUpperCase() + k.slice(1)]) });
 
-  function createLoadingTab(title) {
-    var tab = window.open('', '_blank');
-    if (tab) {
-      try {
-        tab.document.open();
-        tab.document.write('<!DOCTYPE html><html><head><title>' + esc(title || 'Loading Deals...') + '</title><meta charset=utf-8><style>body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#f4f6f8;color:#333;}.box{text-align:center;padding:24px 32px;background:#fff;border-radius:12px;box-shadow:0 4px 16px rgba(0,0,0,0.08);max-width:360px;}.spinner{width:36px;height:36px;border:3px solid #e2e8f0;border-top-color:#058552;border-radius:50%;animation:spin 0.8s linear infinite;margin:0 auto 16px;}@keyframes spin{to{transform:rotate(360deg)}}</style></head><body><div class=box><div class=spinner></div><h3 style="margin-bottom:8px">Scanning Amazon Now deals...</h3><p style="font-size:13px;color:#666">Please wait while deals are collected.</p></div></body></html>');
-        tab.document.close();
-      } catch (e) {}
-    }
-    return tab;
-  }
-
-  function sleep(ms) {
-    return new Promise(function (resolve) {
-      setTimeout(resolve, ms);
-    });
-  }
-
-  // Remove any previous instance of the FAB
-  if (window.__aznowFab) {
-    window.__aznowFab.remove();
-  }
-
-  // Dynamic Brand ID detection (no hardcoded fallback unless user is outside Tez)
-  function detectBrandId() {
-    var stored = sessionStorage.getItem('__aznowBrandId');
-    if (stored) return stored;
-
-    var sp = new URLSearchParams(location.search);
-    var bId = sp.get('qcbrand') || sp.get('brandId') || sp.get('almBrandId');
-    if (bId) return bId;
-
-    var brandLink = document.querySelector('a[href*="brandId="], a[href*="qcbrand="], a[href*="almBrandId="]');
-    if (brandLink) {
-      var m = brandLink.href.match(/(?:brandId|qcbrand|almBrandId)=([^&]+)/);
-      if (m && m[1]) return m[1];
-    }
-
-    var stateScripts = document.querySelectorAll('script[type="a-state"]');
-    for (var i = 0; i < stateScripts.length; i++) {
-      try {
-        var txt = stateScripts[i].textContent || '';
-        if (txt.indexOf('almBrandId') !== -1) {
-          var parsed = JSON.parse(txt);
-          if (parsed && parsed.almBrandId) return parsed.almBrandId;
-        }
-      } catch (e) {}
-    }
-
-    var htmlMatch = document.documentElement.innerHTML.match(/almBrandId['"&:=\s]+([A-Za-z0-9_-]{8,14})/);
-    if (htmlMatch && htmlMatch[1]) return htmlMatch[1];
-
-    return null;
-  }
-
-  var brandId = detectBrandId();
-  if (brandId) {
-    sessionStorage.setItem('__aznowBrandId', brandId);
-  }
-
-  function ensureBrandId() {
-    if (!brandId) {
-      brandId = detectBrandId() || prompt('Please enter your Amazon Now Brand ID (e.g. qqfsWw9RkO):');
-      if (brandId) sessionStorage.setItem('__aznowBrandId', brandId);
-    }
-    return brandId;
-  }
-
-  // Auto-detect current search keyword from URL or input
-  var initialKeyword = '';
-  try {
-    var sp = new URLSearchParams(location.search);
-    initialKeyword = sp.get('searchKeyword') || sp.get('keyword') || sp.get('k') || '';
-    if (!initialKeyword) {
-      var domSearch = document.querySelector('input[type="search"], input[name="field-keywords"], input[name="k"]');
-      if (domSearch && domSearch.value) {
-        initialKeyword = domSearch.value.trim();
-      }
-    }
-  } catch (e) {}
-
-  // Amazon India Discount Refinement Node Map (rnid: 2665398031)
-  var discountPillsData = [
-    { pct: 50, node: '2665401031', label: '50%' },
-    { pct: 60, node: '27060456031', label: '60%' },
-    { pct: 70, node: '27060457031', label: '70%' }
+  // ───────────────────────── Catalogue ─────────────────────────
+  // Category nodes are the Nov 2026 tez/browse catalogue (98 browse aisles + keyword
+  // groups below). Node IDs are Amazon Now browse nodes; only the Ice Cream Store
+  // node uses the merch endpoint, the rest use category.
+  const GROUPS = [
+    { id: 'staples', name: 'Grocery & Staples', subs: [['204870009031', 'Atta & Flours'], ['204870014031', 'Rice & Grains'], ['204870007031', 'Dals & Pulses'], ['204870004031', 'Chana & Whole Pulses'], ['204870005031', 'Cooking Oils & Ghee'], ['204870010031', 'Olive & Premium Oils'], ['204870013031', 'Spices & Masalas'], ['204870008031', 'Salt & Sugar'], ['204870012031', 'Poha & Daliya'], ['204870016031', 'Soya Chunks'], ['219564344031', 'Instant Noodles & Pasta']] },
+    { id: 'cat-dairy', name: 'Dairy, Bread & Eggs', subs: [['204870018031', 'Fresh Milk'], ['204870003031', 'Bread & Bakery'], ['204870006031', 'Curd & Yogurt'], ['204870011031', 'Paneer & Fresh Dairy'], ['204870015031', 'Cheese & Butter'], ['204870019031', 'Fresh Cream'], ['204924567031', 'Dairy Whitener & Powder'], ['204870001031', 'Plant & Coconut Milk']] },
+    { id: 'cat-snacks', name: 'Snacks, Sweets & Treats', subs: [['204924526031', 'Chocolates'], ['204924531031', 'Premium Chocolates'], ['204924530031', 'Chips & Crisps'], ['215540425031', 'Indian Namkeen'], ['204924562031', 'Bhujia & Sev'], ['204924537031', 'Wafers & Biscuits'], ['204924550031', 'Kurkure & Extruded'], ['204924539031', 'Popcorn'], ['204924540031', 'Nachos & Mad Angles'], ['204924552031', 'Sweets & Mithai'], ['204924571031', 'Chikki & Peanut Treats'], ['204924555031', 'Roasted Makhana'], ['204924572031', 'Candies & Marshmallows'], ['204924573031', 'Cakes & Brownies'], ['204924561031', 'Chewing Gums & Mints'], ['204924525031', 'Dry Fruits & Nuts'], ['204924569031', 'Almonds & Cashews (Raw)']] },
+    { id: 'cat-drinks', name: 'Beverages & Drinks', subs: [['204924556031', 'Cold Drinks & Sodas'], ['204924559031', 'Tea (Leaf & Bags)'], ['204924558031', 'Coffee (Instant & Filter)'], ['204924568031', 'Fruit Juices & Nectars'], ['204870017031', 'Milkshakes & Flavored Milk'], ['204924557031', 'Lassi & Buttermilk'], ['204924563031', 'Club Soda & Mixes'], ['205015903031', 'Electrolytes & Energy Drinks']] },
+    { id: 'icecream', name: 'Ice Creams & Frozen', subs: [['216450650031', 'Gourmet Ice Cream Tubs'], ['216450641031', 'Ice Cream Cones & Cornettos'], ['216450655031', 'Ice Cream Sticks & Bars'], ['216450649031', 'Ice Cubes & Party Ice'], ['216450600031', 'Ice Cream Store']] },
+    { id: 'cat-care', name: 'Personal Care & Beauty', subs: [['204992615031', 'Facial Cleansers & Face Wash'], ['204992651031', 'Sunscreens (SPF)'], ['204992652031', 'Face Serums & Treatments'], ['204992632031', 'Face Creams & Moisturizers'], ['204992631031', 'Bathing Soaps & Bars'], ['204992628031', 'Body Wash & Shower Gel'], ['204992627031', 'Body Lotions'], ['204992645031', 'Hair Care & Shampoos'], ['205015907031', 'Hair Growth Serums'], ['204992619031', 'Men Grooming & Shaving'], ['204992654031', 'Feminine Hygiene'], ['204992616031', 'Makeup & Lipsticks']] },
+    { id: 'cat-health', name: 'Oral Care & Health', subs: [['205015906031', 'Toothpaste'], ['205015905031', 'Toothbrushes'], ['205015911031', 'Mouthwash'], ['205015902031', 'Teeth Whitening & Floss'], ['205015895031', 'Whey & Plant Protein'], ['205015896031', 'Nutrition Drinks (Ensure)'], ['205015912031', 'Creatine Monohydrate'], ['205015904031', 'Multivitamins & Supplements'], ['205015909031', 'Condoms & Sexual Wellness'], ['205015908031', 'Lubricants']] },
+    { id: 'cat-home', name: 'Home Care & Cleaning', subs: [['204952379031', 'Liquid Detergent (Matic)'], ['204952381031', 'Detergent Powders'], ['204952380031', 'Detergent Bars'], ['204952375031', 'Detergent Pods & Capsules'], ['204952386031', 'Fabric Conditioners'], ['204952385031', 'Fabric Whiteners (Vanish)'], ['204924564031', 'Dishwash Gels & Bars'], ['204924565031', 'Dishwasher Tablets & Salts'], ['204952368031', 'Floor Cleaners (Lizol)'], ['204952388031', 'Toilet Cleaners (Harpic)'], ['204952387031', 'Bathroom Cleaners'], ['204952373031', 'Glass & Machine Cleaners'], ['204952378031', 'Antiseptic Liquids (Dettol)'], ['204952383031', 'Puja Needs & Agarbatti'], ['204952372031', 'Dog Food'], ['204952374031', 'Cat Food']] },
+    { id: 'cat-kitchen', name: 'Kitchen & Home', subs: [['206264740031', 'Pressure Cookers'], ['206264741031', 'Storage Containers'], ['206264742031', 'Lunch Boxes & Tiffins'], ['206264743031', 'Insulated Bottles & Flasks'], ['205015892031', 'Fast Chargers & Cables'], ['204952370031', 'Cloth Stands & Hangers']] },
+    { id: 'cat-fresh', name: 'Fresh Produce & Meat', subs: [['218833871031', 'Fresh Vegetables'], ['218833884031', 'Fresh Fruits'], ['218876203031', 'Meat & Seafood']] },
+    { id: 'cat-baby', name: 'Baby Care', subs: [['211421666031', 'Diapers & Baby Care']] },
+    { id: 'cat-paan', name: 'Paan Corner', subs: [['219564338031', 'Rolling Papers & Lighters']] },
+    KWG('grocery', 'Grocery (search)', ['dal', 'oil', 'ghee', 'sugar', 'salt', 'masala', 'dry fruits']),
+    KWG('snacks', 'Snacks (search)', ['chips', 'biscuits', 'namkeen', 'chocolate', 'noodles']),
+    KWG('drinks', 'Drinks (search)', ['tea', 'coffee', 'juice', 'cold drink']),
+    KWG('dairy', 'Dairy (search)', ['milk', 'paneer', 'butter', 'cheese', 'eggs']),
+    KWG('care', 'Personal Care (search)', ['shampoo', 'soap', 'toothpaste', 'face wash', 'diaper']),
+    KWG('home', 'Home (search)', ['detergent', 'dishwash', 'cleaner', 'tissue']),
+    KWG('tech', 'Electronics (search)', ['charger', 'earphones', 'cable', 'power bank'])
   ];
-
-  var selectedMinDiscount = 50;
-  var selectedDiscountNode = '2665401031';
-  var TEZ_SRS_NODE = '100147972031';
-
-  // Mapping of category nodes requiring merch endpoint vs category endpoint
-  var merchMap = {
-    216450600031: 1
+  function pageResult(items, more, error) { items.more = more; if (error) items.error = error; return items; }
+  function classifyFetchError(status, ct) {
+    if (status === 503) return 'Amazon returned HTTP 503 instead of deals. Open Amazon Now normally and check that your session and delivery address work before retrying.';
+    if (status === 429) return 'Amazon rate-limited the scan (HTTP 429). Wait a few minutes and retry.';
+    if (status === 401 || status === 403) return 'Amazon refused the session (HTTP ' + status + '). Sign in to amazon.in again, then retry.';
+    if (status === 204) return 'Amazon returned no data (HTTP 204). Sign in and set your Amazon Now address first.';
+    if (ct && ct.indexOf('json') < 0) return 'Amazon returned a web page instead of data (signed out or a robot check). Open amazon.in normally, complete any check, then retry.';
+    return 'Amazon returned HTTP ' + status + ' instead of deal data.';
+  }
+  function brandId() {
+    if (store.brandId) return store.brandId;
+    try {
+      const v = sessionStorage.getItem('__aznowBrandId'); if (v) return v;
+      const q = new URLSearchParams(location.search);
+      const qp = q.get('qcbrand') || q.get('brandId') || q.get('almBrandId');
+      if (qp) return qp;
+      const link = document.querySelector('a[href*="brandId="], a[href*="qcbrand="], a[href*="almBrandId="]');
+      if (link) { const m = link.href.match(/(?:brandId|qcbrand|almBrandId)=([^&]+)/); if (m && m[1]) return m[1]; }
+      const scripts = document.querySelectorAll('script[type="a-state"]');
+      for (const sc of scripts) { try { const parsed = JSON.parse(sc.textContent || ''); if (parsed && parsed.almBrandId) return parsed.almBrandId; } catch (e) { /* not JSON */ } }
+      const hm = document.documentElement.innerHTML.match(/almBrandId['"&:=\s]+([A-Za-z0-9_-]{8,14})/);
+      if (hm && hm[1]) return hm[1];
+      return '';
+    } catch (e) { return ''; }
+  }
+  const first = (...v) => { for (const x of v) { const s = x && typeof x === 'object' ? (x.name || x.displayName || x.text) : x; if (s) return String(s); } return ''; };
+  function normalise(y, cat) {
+    const title = y.title;
+    const buy = y.buyingPrice;
+    const sell = price(buy) || price(y.price) || price(y.offerPrice) || price(y.dealPrice);
+    if (!title || !sell) return null;
+    let mrp = price(y.listPrice); if (mrp < sell) mrp = sell;
+    let disc = y.savings && y.savings.percentage != null ? pctOf(y.savings.percentage) : NaN;
+    if (!(disc > 0)) disc = mrp > sell ? Math.round((mrp - sell) / mrp * 100) : 0;
+    const hi = y.heroImage || {}, pi = (y.productImages && y.productImages[0]) || {};
+    const img = hi.mediumResImageUrl || hi.lowResImageUrl || hi.highResImageUrl || pi.lowResImageUrl || pi.highResImageUrl || (typeof y.image === 'string' ? y.image : '') || '';
+    const brand = first(y.brand, y.brandName, y.brandText, y.byLine, y.byline, y.manufacturer) || guessBrand(title);
+    return { id: String(y.asin), title: String(title) + (y.packSize ? ' · ' + y.packSize : ''), brand, price: sell, mrp, disc, save: mrp - sell, img, url: 'https://www.amazon.in/dp/' + y.asin, inStock: true, cat };
+  }
+  function extract(json, cat) {
+    const out = [], seen = new Set();
+    const root = json && json.response ? json.response : json;
+    (function walk(o, d) {
+      if (!o || typeof o !== 'object' || d > 16) return;
+      if (Array.isArray(o)) { for (const x of o) walk(x, d + 1); return; }
+      if (o.asin && o.title && o.buyingPrice) { const p = normalise(o, cat); if (p && !seen.has(p.id)) { seen.add(p.id); out.push(p); } return; }
+      for (const k in o) walk(o[k], d + 1);
+    })(root, 0);
+    return out;
+  }
+  async function fetchPage(job, page, ctl, offset = (page - 1) * (job.kind === 'cat' ? 1 : 10)) {
+    const bid = brandId();
+    if (job.kind === 'top') return fetchSearchPage(job, page, ctl, bid);
+    if (!bid) {
+      return pageResult([], false, 'No Brand ID found. Open amazon.in/tez/browse/home so your Amazon Now address and brand ID are set, then scan again.');
+    }
+    const url = job.kind === 'kw'
+      ? 'https://www.amazon.in/tez/browse/searchByKeyword?keyword=' + encodeURIComponent(job.q) + '&brandId=' + encodeURIComponent(bid) + '&offset=' + offset + '&spellCorrectionDisabled=false'
+      : 'https://www.amazon.in/tez/browse/' + (job.merch ? 'merch' : 'category') + '?nodeId=' + job.node + '&brandId=' + encodeURIComponent(bid) + '&offset=' + offset;
+    for (let a = 0; a < 4; a++) {
+      if (ctl.stop) throw new Error('stopped');
+      try {
+        const r = await W.fetch(url, { credentials: 'include' });
+        if (r.status === 429 || r.status >= 500) {
+          if (a === 3) return pageResult([], false, classifyFetchError(r.status, ''));
+          await sleep((r.status === 429 || r.status === 503 ? 4000 : 2000) * (a + 1));
+          continue;
+        }
+        // Signed out or no Amazon Now location: Amazon answers 204, or a sign-in /
+        // robot-check page instead of data. Surface that instead of a blank grid.
+        if (!r.ok || r.status === 204 || (r.headers.get('content-type') || '').indexOf('json') < 0) {
+          return pageResult([], false, classifyFetchError(r.status, r.headers.get('content-type') || ''));
+        }
+        const data = await r.json();
+        const items = extract(data, job.g.name + ' › ' + job.name);
+        const meta = data && data.data && data.data.metadata;
+        const next = Number(meta?.nextOffset);
+        const nextOffset = Number.isSafeInteger(next) && next > offset ? next : undefined;
+        const more = meta?.hasMoreWidgets ?? (nextOffset !== undefined || items.length >= 10);
+        // Fallback shape: tez JSON empty for a keyword search — retry once against
+        // the /s global search page and parse its cards instead of showing nothing.
+        if (job.kind === 'kw' && page === 1 && !items.length && !more) {
+          try {
+            const hr = await W.fetch('https://www.amazon.in/s?i=amazontez&k=' + encodeURIComponent(job.q) + '&s=pct-off-with-tax&dc', { credentials: 'include' });
+            if (hr.ok) {
+              const fb = extractFromSearchHtml(await hr.text(), job.g.name + ' › ' + job.name);
+              if (fb.items.length) return pageResult(fb.items, false);
+              if (fb.error) return pageResult([], false, fb.error);
+            }
+          } catch (e) { /* fallback is best-effort; keep the empty tez result */ }
+        }
+        return Object.assign(pageResult(items, !!more), { nextOffset });
+      } catch (e) { if (a < 3) await sleep(700 * (a + 1)); }
+    }
+    return pageResult([], false, 'Could not read deal data from Amazon. Check your connection and try again.');
+  }
+  async function fetchSearchPage(job, page, ctl, bid) {
+    const node = '100147972031';
+    const scope = 'n:' + node + (job.high ? ',p_n_pct-off-with-tax:27060457031' : '');
+    const params = new URLSearchParams({ i: 'amazontez', srs: node, bbn: node, rh: scope, s: 'pct-off-with-tax', dc: '', page });
+    if (job.q) params.set('k', job.q);
+    if (bid) params.set('almBrandId', bid);
+    for (let a = 0; a < 4 && !ctl.stop; a++) {
+      try {
+        const r = await W.fetch('https://www.amazon.in/s?' + params, { credentials: 'include' });
+        if (r.status === 503 && /do not support your session or client/i.test(await r.text())) {
+          return pageResult([], false, classifyFetchError(r.status, ''));
+        }
+        if (a < 3 && (r.status === 429 || r.status >= 500)) {
+          await sleep((r.status === 429 || r.status === 503 ? 4000 : 2000) * (a + 1));
+          continue;
+        }
+        if (!r.ok || r.status === 204) return pageResult([], false, classifyFetchError(r.status, ''));
+        const html = await r.text();
+        const { items, error } = extractFromSearchHtml(html, job.name);
+        const desktopNext = /<a\b(?=[^>]*class="[^"]*\bs-pagination-next\b)(?![^>]*(?:s-pagination-disabled|aria-disabled="true"))[^>]*>/i;
+        const mobileNext = /<li\b(?=[^>]*class="[^"]*\ba-last\b)(?![^>]*a-disabled)[^>]*>\s*<a\b/i;
+        return pageResult(items, !error && (desktopNext.test(html) || mobileNext.test(html)), error);
+      } catch (e) { if (a < 3) await sleep(700 * (a + 1)); }
+    }
+    return pageResult([], false, 'Could not read deal data from Amazon. Check your connection and try again.');
+  }
+  const P = {
+    key: 'anr_v1', hostRe: /(^|\.)amazon\.in$/,
+    defaults: { groups: ['staples', 'grocery', 'snacks'], brandId: '', depth: 2 },
+    jobs: st => {
+      const jobs = [];
+      for (const g of GROUPS) {
+        if (!st.groups.includes(g.id)) continue;
+        for (const [c, n] of g.subs) jobs.push(/^\d+$/.test(c) ? { g, name: n, kind: 'cat', node: c, merch: c === '216450600031' } : { g, name: n, kind: 'kw', q: c });
+      }
+      return jobs;
+    },
+    fetchPage,
+    locCheck: () => brandId() ? true : null,
+    locUI: (st, e) => `<label class="row" style="margin-bottom:8px"><span>Brand ID</span><input class="fld" style="width:150px" data-in="brandId" placeholder="auto-detect" value="${e(st.brandId)}"></label>`,
+    locInput: (k, v) => { if (k === 'brandId') { store.brandId = v.trim().slice(0, 64); save(); return true; } return false; }
   };
-
-  // Structured Categories & Subcategories
-  var categoriesData = [
-    {
-      icon: '🌾',
-      name: 'Grocery & Staples',
-      subs: [
-        ['Atta & Flours', '204870009031'],
-        ['Rice & Grains', '204870014031'],
-        ['Dals & Pulses', '204870007031'],
-        ['Chana & Whole Pulses', '204870004031'],
-        ['Cooking Oils & Ghee', '204870005031'],
-        ['Olive & Premium Oils', '204870010031'],
-        ['Spices & Masalas', '204870013031'],
-        ['Salt & Sugar', '204870008031'],
-        ['Poha & Daliya', '204870012031'],
-        ['Soya Chunks', '204870016031'],
-        ['Instant Noodles & Pasta', '219564344031']
-      ]
-    },
-    {
-      icon: '🥛',
-      name: 'Dairy, Bread & Eggs',
-      subs: [
-        ['Fresh Milk', '204870018031'],
-        ['Bread & Bakery', '204870003031'],
-        ['Curd & Yogurt', '204870006031'],
-        ['Paneer & Fresh Dairy', '204870011031'],
-        ['Cheese & Butter', '204870015031'],
-        ['Fresh Cream', '204870019031'],
-        ['Dairy Whitener & Powder', '204924567031'],
-        ['Plant & Coconut Milk', '204870001031']
-      ]
-    },
-    {
-      icon: '🍿',
-      name: 'Snacks, Sweets & Treats',
-      subs: [
-        ['Chocolates', '204924526031'],
-        ['Premium Chocolates', '204924531031'],
-        ['Chips & Crisps', '204924530031'],
-        ['Indian Namkeen', '215540425031'],
-        ['Bhujia & Sev', '204924562031'],
-        ['Wafers & Biscuits', '204924537031'],
-        ['Kurkure & Extruded', '204924550031'],
-        ['Popcorn', '204924539031'],
-        ['Nachos & Mad Angles', '204924540031'],
-        ['Sweets & Mithai', '204924552031'],
-        ['Chikki & Peanut Treats', '204924571031'],
-        ['Roasted Makhana', '204924555031'],
-        ['Candies & Marshmallows', '204924572031'],
-        ['Cakes & Brownies', '204924573031'],
-        ['Chewing Gums & Mints', '204924561031'],
-        ['Dry Fruits & Nuts', '204924525031'],
-        ['Almonds & Cashews (Raw)', '204924569031']
-      ]
-    },
-    {
-      icon: '🥤',
-      name: 'Beverages & Drinks',
-      subs: [
-        ['Cold Drinks & Sodas', '204924556031'],
-        ['Tea (Leaf & Bags)', '204924559031'],
-        ['Coffee (Instant & Filter)', '204924558031'],
-        ['Fruit Juices & Nectars', '204924568031'],
-        ['Milkshakes & Flavored Milk', '204870017031'],
-        ['Lassi & Buttermilk', '204924557031'],
-        ['Club Soda & Mixes', '204924563031'],
-        ['Electrolytes & Energy Drinks', '205015903031']
-      ]
-    },
-    {
-      icon: '🍦',
-      name: 'Ice Creams & Frozen',
-      subs: [
-        ['Gourmet Ice Cream Tubs', '216450650031'],
-        ['Ice Cream Cones & Cornettos', '216450641031'],
-        ['Ice Cream Sticks & Bars', '216450655031'],
-        ['Ice Cubes & Party Ice', '216450649031'],
-        ['Ice Cream Store', '216450600031']
-      ]
-    },
-    {
-      icon: '🧴',
-      name: 'Personal Care & Beauty',
-      subs: [
-        ['Facial Cleansers & Face Wash', '204992615031'],
-        ['Sunscreens (SPF)', '204992651031'],
-        ['Face Serums & Treatments', '204992652031'],
-        ['Face Creams & Moisturizers', '204992632031'],
-        ['Bathing Soaps & Bars', '204992631031'],
-        ['Body Wash & Shower Gel', '204992628031'],
-        ['Body Lotions', '204992627031'],
-        ['Hair Care & Shampoos', '204992645031'],
-        ['Hair Growth Serums', '205015907031'],
-        ['Men Grooming & Shaving', '204992619031'],
-        ['Feminine Hygiene', '204992654031'],
-        ['Makeup & Lipsticks', '204992616031']
-      ]
-    },
-    {
-      icon: '🪥',
-      name: 'Oral Care & Health',
-      subs: [
-        ['Toothpaste', '205015906031'],
-        ['Toothbrushes', '205015905031'],
-        ['Mouthwash', '205015911031'],
-        ['Teeth Whitening & Floss', '205015902031'],
-        ['Whey & Plant Protein', '205015895031'],
-        ['Nutrition Drinks (Ensure)', '205015896031'],
-        ['Creatine Monohydrate', '205015912031'],
-        ['Multivitamins & Supplements', '205015904031'],
-        ['Condoms & Sexual Wellness', '205015909031'],
-        ['Lubricants', '205015908031']
-      ]
-    },
-    {
-      icon: '🧹',
-      name: 'Home Care & Cleaning',
-      subs: [
-        ['Liquid Detergent (Matic)', '204952379031'],
-        ['Detergent Powders', '204952381031'],
-        ['Detergent Bars', '204952380031'],
-        ['Detergent Pods & Capsules', '204952375031'],
-        ['Fabric Conditioners', '204952386031'],
-        ['Fabric Whiteners (Vanish)', '204952385031'],
-        ['Dishwash Gels & Bars', '204924564031'],
-        ['Dishwasher Tablets & Salts', '204924565031'],
-        ['Floor Cleaners (Lizol)', '204952368031'],
-        ['Toilet Cleaners (Harpic)', '204952388031'],
-        ['Bathroom Cleaners', '204952387031'],
-        ['Glass & Machine Cleaners', '204952373031'],
-        ['Antiseptic Liquids (Dettol)', '204952378031'],
-        ['Puja Needs & Agarbatti', '204952383031'],
-        ['Dog Food', '204952372031'],
-        ['Cat Food', '204952374031']
-      ]
-    },
-    {
-      icon: '🍳',
-      name: 'Kitchen & Home',
-      subs: [
-        ['Pressure Cookers', '206264740031'],
-        ['Storage Containers', '206264741031'],
-        ['Lunch Boxes & Tiffins', '206264742031'],
-        ['Insulated Bottles & Flasks', '206264743031'],
-        ['Fast Chargers & Cables', '205015892031'],
-        ['Cloth Stands & Hangers', '204952370031']
-      ]
-    },
-    {
-      icon: '🥦',
-      name: 'Fresh Produce & Meat',
-      subs: [
-        ['Fresh Vegetables', '218833871031'],
-        ['Fresh Fruits', '218833884031'],
-        ['Meat & Seafood', '218876203031']
-      ]
-    },
-    {
-      icon: '👶',
-      name: 'Baby Care',
-      subs: [
-        ['Diapers & Baby Care', '211421666031']
-      ]
-    },
-    {
-      icon: '🌿',
-      name: 'Paan Corner',
-      subs: [
-        ['Rolling Papers & Lighters', '219564338031']
-      ]
+  // ── Fallback: Amazon Now global search page (/s?i=amazontez) as HTML ──────────
+  // Second API shape. When the tez/browse JSON endpoint returns nothing for a keyword,
+  // fetchPage retries once against the /s search page and parses its product cards.
+  // Selectors mirror the Nov 2026 audit: any div[data-asin] counts (Amazon sometimes
+  // drops data-component-type), sponsored cards are skipped, prices come from
+  // data-csa-c-price-to-pay / strike-through with .a-offscreen fallbacks.
+  // Regex-based (no DOMParser) so the same code runs in the browser and in node tests.
+  function extractFromSearchHtml(html, cat) {
+    const low = String(html || '').toLowerCase();
+    if (low.indexOf('service unavailable') !== -1 || low.indexOf('rush hour') !== -1) return { items: [], error: 'Amazon returned a 503 Service Unavailable / rush-hour error page instead of search results. Wait a few minutes and retry from a normal browser tab.' };
+    if (low.indexOf('robot check') !== -1 || low.indexOf('enter the characters you see') !== -1 || low.indexOf('automated access') !== -1) return { items: [], error: 'Amazon showed a robot / CAPTCHA check instead of search results. Open amazon.in normally, complete the check, then retry the search.' };
+    const dec = t => String(t || '').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').trim();
+    const num = t => { if (t == null) return 0; const m = String(t).replace(/,/g, '').match(/\d+(\.\d+)?/); return m ? +m[0] : 0; };
+    const out = [], seen = new Set();
+    const source = String(html || '');
+    const parts = source.split(/(<div\b[^>]*\bdata-asin="([A-Za-z0-9]{10})"[^>]*>)/);
+    for (let i = 1; i < parts.length; i += 3) {
+      const [opening, asin, seg] = parts.slice(i, i + 3);
+      if (seen.has(asin)) continue;
+      if (/puis-sponsored-label-text|sp-sponsored-result/.test(opening + seg.slice(0, 6000))) continue;
+      const tm = seg.match(/<h2\b[^>]*>([\s\S]{1,1200}?)<\/h2>/i);
+      const title = tm ? dec(tm[1].replace(/<[^>]*>/g, '')) : '';
+      if (!title) continue;
+      let sell = num((seg.match(/data-csa-c-price-to-pay="([^"]+)"/) || [])[1]);
+      let mrp = num((seg.match(/data-csa-c-strike-through-price="([^"]+)"/) || [])[1]);
+      const sm = seg.match(/data-a-strike[\s\S]{0,500}?<span class="a-offscreen">([^<]+)<\/span>/);
+      if (!mrp && sm) mrp = num(sm[1]);
+      if (!sell) {
+        const off = [...seg.matchAll(/<span class="a-offscreen">[^<]*?([\d,]+(?:\.\d+)?)[^<]*<\/span>/g)].map(m => num(m[1])).filter(n => n > 0);
+        if (off.length) sell = off[0];
+        if (!mrp && off.length > 1) mrp = off[1];
+      }
+      if (!sell) continue;
+      if (!mrp || mrp < sell) mrp = sell;
+      let disc = mrp > sell ? Math.round((mrp - sell) / mrp * 100) : 0;
+      if (!disc) { const dm = seg.match(/\((\d+)%\s*off\)/i); if (dm) disc = parseInt(dm[1], 10); }
+      const im = seg.match(/<img[^>]*class="[^"]*s-image[^"]*"[^>]*src="([^"]+)"/) || seg.match(/<img[^>]+src="([^"]+)"/);
+      const img = im ? im[1] : '';
+      seen.add(asin);
+      out.push({ id: asin, title, brand: guessBrand(title), price: sell, mrp, disc, save: mrp - sell, img, url: 'https://www.amazon.in/dp/' + asin, inStock: true, cat });
     }
-  ];
-
-  // URL builders
-  function buildGlobalSearchUrl(discNodeId, page, priceFacet, sortMode) {
-    var rh = 'n%3A' + TEZ_SRS_NODE + '%2Cp_n_pct-off-with-tax%3A' + discNodeId;
-    if (priceFacet) {
-      rh += '%2Cp_36%3A' + priceFacet;
-    }
-    var sParam = sortMode || 'pct-off-with-tax';
-    var almParam = brandId ? '&almBrandId=' + encodeURIComponent(brandId) : '';
-    return (
-      'https://www.amazon.in/s?i=amazontez&srs=' +
-      TEZ_SRS_NODE +
-      '&bbn=' +
-      TEZ_SRS_NODE +
-      '&rh=' +
-      rh +
-      '&s=' +
-      sParam +
-      almParam +
-      '&dc&page=' +
-      page
-    );
+    return { items: out, error: null };
   }
-
-  function buildKeywordSearchUrl(keyword, discNodeId, page, sortMode) {
-    var sParam = sortMode || 'pct-off-with-tax';
-    var almParam = brandId ? '&almBrandId=' + encodeURIComponent(brandId) : '';
-    return (
-      'https://www.amazon.in/s?i=amazontez&srs=' +
-      TEZ_SRS_NODE +
-      '&bbn=' +
-      TEZ_SRS_NODE +
-      '&k=' +
-      encodeURIComponent(keyword) +
-      '&rh=n%3A' +
-      TEZ_SRS_NODE +
-      '%2Cp_n_pct-off-with-tax%3A' +
-      discNodeId +
-      '&s=' +
-      sParam +
-      almParam +
-      '&dc&page=' +
-      page
-    );
+  // ── Built-in self-test (sidebar button + api.runSelfTest) ───────────────────
+  // Pure: runs the parser over embedded fixtures and the error classifier, returns
+  // { ok, checks: [{ name, pass }] }. The click handler turns it into a toast.
+  // test-results-tab.js runs this same function in node.
+  function selfTest() {
+    const checks = [];
+    const tez = { data: { widgets: [{ data: { products: [
+      { asin: 'B0SELF0001', title: 'Test Atta 10 kg', buyingPrice: { amount: 450 }, listPrice: { amount: 900 }, savings: { percentage: 50 }, heroImage: { mediumResImageUrl: 'https://example.com/a.jpg' }, packSize: '10 kg' },
+      { asin: 'B0SELF0002', title: 'Test Rice 5 kg', buyingPrice: '299', listPrice: '599', heroImage: {}, packSize: '5 kg' },
+      { asin: 'B0SELF0003', title: 'Test Dal 1 kg', buyingPrice: { max: 100 }, listPrice: { max: 1000 }, heroImage: {}, packSize: '1 kg' },
+      { asin: 'B0SELF0004', title: 'Test Oil 1 L', buyingPrice: { amount: 99 }, listPrice: '₹999', heroImage: {}, packSize: '1 L' },
+      { asin: 'B0SELF0005', title: 'Test Coffee 200 g', buyingPrice: { amount: 100 }, listPrice: { amount: 1000 }, savings: { percentage: 0.9 }, heroImage: {}, packSize: '200 g' },
+      { title: 'No ASIN here', buyingPrice: { amount: 10 }, listPrice: { amount: 20 } }
+    ] } }] } };
+    const got = extract(tez, 'Self-test');
+    checks.push({ name: 'tez parser: 5 valid items extracted, item without ASIN skipped', pass: got.length === 5 && got[0].disc === 50 && got[1].price === 299 });
+    checks.push({ name: 'tez parser: highest-discount shapes keep their discount (string prices 50%, max-only prices 90%, string MRP 90%, fraction savings 90%)', pass: got[1].disc === 50 && got[2].disc === 90 && got[3].disc === 90 && got[4].disc === 90 });
+    const html = '<div data-asin="B0SELF0011" data-component-type="s-search-result"><h2><a><span>Test Diya Set</span></a></h2><span data-csa-c-price-to-pay="99" data-csa-c-strike-through-price="329"></span><img class="s-image" src="https://example.com/d.jpg"></div>'
+      + '<div data-asin="B0SELF0012"><h2><a><span>Sponsored Diya</span></a></h2><span class="puis-sponsored-label-text">Sponsored</span><span data-csa-c-price-to-pay="10" data-csa-c-strike-through-price="20"></span></div>'
+      + '<div data-asin="B0SELF0013"><h2><a><span>Test Lights Pack</span></a></h2><span class="a-price"><span class="a-offscreen">₹149</span></span><span class="a-price" data-a-strike><span class="a-offscreen">₹499</span></span></div>';
+    const fb = extractFromSearchHtml(html, 'Self-test');
+    checks.push({ name: '/s HTML fallback: 2 cards parsed, sponsored card skipped', pass: fb.items.length === 2 && fb.items[0].disc === 70 && fb.items[1].price === 149 });
+    checks.push({ name: 'error classifier: 503 and robot-check pages surface a message, not a blank grid', pass: classifyFetchError(503, '').indexOf('503') !== -1 && extractFromSearchHtml('<html>robot check enter the characters you see</html>', 'x').error !== null });
+    checks.push({ name: 'paging: a full page reports more=true, a short page more=false', pass: pageResult([1, 2], true).more === true && pageResult([1], false).more === false });
+    return { ok: checks.every(c => c.pass), checks };
   }
-
-  function buildKeywordRawSearchUrl(keyword, page, sortMode) {
-    var sParam = sortMode || 'relevanceblender';
-    var almParam = brandId ? '&almBrandId=' + encodeURIComponent(brandId) : '';
-    return (
-      'https://www.amazon.in/s?i=amazontez&srs=' +
-      TEZ_SRS_NODE +
-      '&bbn=' +
-      TEZ_SRS_NODE +
-      '&k=' +
-      encodeURIComponent(keyword) +
-      '&rh=n%3A' +
-      TEZ_SRS_NODE +
-      '&s=' +
-      sParam +
-      almParam +
-      '&dc&page=' +
-      page
-    );
+  // ── Export helpers ───────────────────────────────────────────────────────────
+  function toCSV(list) {
+    const rows = [['Title', 'Brand', 'Category', 'Price', 'MRP', 'Discount %', 'Saving', 'In stock', 'URL']].concat(list.map(p => [p.title, p.brand, p.cat, p.price, p.mrp, p.disc, p.save, p.inStock, p.url]));
+    return rows.map(r => r.map(c => {
+      const text = typeof c === 'string' && /^[\s]*[=+\-@]/.test(c) ? "'" + c : String(c);
+      return '"' + text.replace(/"/g, '""') + '"';
+    }).join(',')).join('\n');
   }
+  // Live data can only be read from the store's own site, inside your logged-in tab.
+  const OFFSITE = !P.hostRe.test(location.hostname);
 
-  function buildCategoryUrl(nodeId, offset) {
-    var endpoint = merchMap[nodeId] ? 'merch' : 'category';
-    return (
-      'https://www.amazon.in/tez/browse/' +
-      endpoint +
-      '?nodeId=' +
-      nodeId +
-      '&brandId=' +
-      brandId +
-      '&offset=' +
-      offset
-    );
-  }
+  const KEY = P.key;
+  const defaults = Object.assign({
+    theme: 'auto', view: 'grid', sort: 'disc', minDisc: 30, discountBands: [], maxPrice: 0, priceBand: '', depth: 3,
+    stockOnly: true, favs: [], hidden: [], list: {}, prices: {}, lastScan: 0
+  }, P.defaults);
+  let store;
+  try { store = Object.assign({}, defaults, JSON.parse(localStorage.getItem(KEY) || '{}')); } catch (e) { store = Object.assign({}, defaults); }
+  const save = () => { try { localStorage.setItem(KEY, JSON.stringify(store)); } catch (e) { /* quota/private mode */ } };
+  store.groups = (store.groups || []).filter(id => GROUPS.some(g => g.id === id));
+  if (!store.groups.length) store.groups = defaults.groups.slice();
+  delete store.auto; // every scan is started by hand
+  // v3: Hunter scans every category by itself and leads with the biggest discounts.
+  if (store.v !== 3) { store.groups = GROUPS.map(g => g.id); store.sort = 'disc'; store.depth = (typeof P !== 'undefined' && P.defaults && P.defaults.depth) || 2; store.v = 3; save(); }
 
-  // Smart category inference based on title and dark-store metadata
-  function inferCategory(title, wdgHint) {
-    var t = (title || '').toLowerCase();
-    var w = (wdgHint || '').toLowerCase();
+  // ───────────────────────── State ─────────────────────────
+  const S = { products: new Map(), scanning: false, done: 0, total: 0, errors: 0, ctl: { stop: false },
+    q: '', brand: '', cat: '', unitBase: '', preset: '', pick: false, tgm: false, favOnly: false, newOnly: false, shown: 60, tab: 'best', panel: false, startedAt: 0, fetched: 0, fetchErrors: new Map(), tried: false };
 
-    // 1. Pooja / Religious Needs (distinct priority)
-    if (/\b(pooja|puja|agarbatti|incense|camphor|diya|havan|dhoop|chandan|kapoor|cotton\s*wicks?|batti|sambrani|gopuram|mangalam|holy|rakhi|rakshabandhan|rakhee|rakshasutra|lumba|raakhee)\b/i.test(t)) {
-      return 'Pooja & Religious Needs';
-    }
-
-    // 2. Snacks, Sweets & Treats
-    if (/\b(chocolate|chocolates|chips|namkeen|biscuit|biscuits|cookies|cookie|kurkure|sweets|mithai|chikki|popcorn|nachos|makhana|candies|candy|cake|cakes|brownie|dry\s*fruits|nuts|almonds|cashews|raisins|peanuts)\b/i.test(t)) {
-      return 'Snacks, Sweets & Treats';
-    }
-
-    // 3. Dairy, Bread & Eggs
-    if (/\b(milk|curd|yogurt|paneer|cheese|butter|bread|eggs?|fresh\s*cream|whipping\s*cream|cooking\s*cream|dairy\s*whitener)\b/i.test(t) || w.indexOf('dairy') !== -1) {
-      return 'Dairy, Bread & Eggs';
-    }
-
-    // 4. Grocery & Staples
-    if (/\b(atta|flour|rice|dal|dals|pulses|chana|cooking\s*oil|mustard\s*oil|sunflower\s*oil|refined\s*oil|ghee|salt|sugar|masala|spices|poha|daliya|soya|grains|besan|maida|sooji)\b/i.test(t) || w.indexOf('grocery') !== -1) {
-      return 'Grocery & Staples';
-    }
-
-    // 5. Beverages & Drinks
-    if (/\b(tea|coffee|juice|juices|coke|pepsi|cola|drink|drinks|soda|energy\s*drink|milkshake|lassi|buttermilk|squash|syrup)\b/i.test(t)) {
-      return 'Beverages & Drinks';
-    }
-
-    // 6. Ice Creams & Frozen
-    if (/\b(ice\s*cream|cornetto|kulfi|frozen)\b/i.test(t)) {
-      return 'Ice Creams & Frozen';
-    }
-
-    // 7. Personal Care & Beauty
-    if (/\b(shampoo|conditioner|soap|body\s*wash|face\s*wash|lotion|serum|sunscreen|cream|moisturiz|perfume|deodorant|deo|lipstick|kajal|makeup|skincare|hair|facial)\b/i.test(t) || w.indexOf('beauty') !== -1) {
-      return 'Personal Care & Beauty';
-    }
-
-    // 8. Oral Care & Health
-    if (/\b(toothpaste|toothbrush|mouthwash|protein|supplement|vitamins?|creatine|condom)\b/i.test(t)) {
-      return 'Oral Care & Health';
-    }
-
-    // 9. Home Care & Cleaning
-    if (/\b(detergent|liquid\s*wash|dishwash|cleaner|lizol|harpic|mop|broom|repellent|garbage\s*bags?|napkin|tissue|fabric|vanish|comfort|surf|aerial|tide)\b/i.test(t) || w.indexOf('home') !== -1) {
-      return 'Home & Cleaning';
-    }
-
-    // 10. Kitchen & Dining
-    if (/\b(cooker|chopper|bottle|flask|container|tiffin|pan|knife|kettle|plate|glass|mug|utensil|board)\b/i.test(t) || w.indexOf('kitchen') !== -1) {
-      return 'Kitchen & Dining';
-    }
-
-    // 11. Electronics & Gadgets
-    if (/\b(watch|smartwatch|cable|charger|earphones?|headphones?|mouse|keyboard|power\s*bank|adapter|battery|bulb|led|tech)\b/i.test(t) || w.indexOf('ce_') !== -1 || w.indexOf('pc_') !== -1) {
-      return 'Electronics & Gadgets';
-    }
-
-    // 12. Luggage & Bags
-    if (/\b(backpack|bag|suitcase|trolley|duffle|wallet|pouch)\b/i.test(t) || w.indexOf('luggage') !== -1) {
-      return 'Luggage & Bags';
-    }
-
-    // 13. Baby Care
-    if (/\b(diaper|diapers|baby\s*wipes?|baby\s*lotion|baby\s*wash|baby\s*oil)\b/i.test(t) || w.indexOf('baby') !== -1) {
-      return 'Baby Care';
-    }
-
-    // Fallback: Clean WDG hint or 'General'
-    if (w) {
-      var cleanWdg = w.replace(/_display_on_website/g, '').replace(/_/g, ' ').trim();
-      return cleanWdg.charAt(0).toUpperCase() + cleanWdg.slice(1);
-    }
-
-    return 'General Essentials';
-  }
-
-  // Extract brand from product data and title
-  function extractBrand(title, y) {
-    var rawBrand =
-      (y && y.brand && (typeof y.brand === 'string' ? y.brand : (y.brand.name || y.brand.displayName || y.brand.text))) ||
-      (y && y.brandName) ||
-      (y && y.brandText) ||
-      (y && y.byLine) ||
-      (y && y.byline) ||
-      (y && y.brandOrManufacturer) ||
-      (y && y.manufacturer) ||
-      (y && y.productOverview && y.productOverview.brand) ||
-      (y && y.attributes && y.attributes.brand) ||
-      '';
-
-    if (typeof rawBrand === 'string' && rawBrand.trim()) {
-      return rawBrand.replace(/^(by|brand:)\s+/i, '').trim();
-    }
-
-    if (y && y.extraProductDetails && Array.isArray(y.extraProductDetails)) {
-      for (var i = 0; i < y.extraProductDetails.length; i++) {
-        var epd = y.extraProductDetails[i];
-        if (epd && (epd.id === 'manufacturer' || epd.id === 'brand') && typeof epd.value === 'string' && epd.value.trim()) {
-          return epd.value.trim();
+  // ───────────────────────── Scanner ─────────────────────────
+  async function scan(mode, keyword = '') {
+    if (S.scanning) return;
+    if (OFFSITE) { toast('Open ' + PLATFORM + ' to fetch live deals.'); return; }
+    if (typeof captureUI === 'function') { autoScroll(); return; }
+    const top = mode === 'top';
+    const jobs = top ? [true, false].map(high => ({ kind: 'top', name: 'Amazon Now', q: keyword, high })) : P.jobs(store);
+    if (!jobs.length) { toast('Pick at least one category'); return; }
+    S.scanning = true; S.ctl = { stop: false }; S.done = 0; S.errors = 0; S.fetched = 0; S.fetchErrors.clear(); S.total = jobs.length; S.startedAt = Date.now();
+    S.products.clear(); S.shown = 60; S.scanMode = mode;
+    S.searchTerm = keyword;
+    if (top) { S.tab = 'best'; S.cat = ''; S.q = ''; S.pick = false; }
+    render();
+    const ctl = S.ctl, queue = jobs.slice();
+    const runJob = async job => {
+      const seen = new Set();
+      try {
+        let offset = 0;
+        for (let page = 1; page <= (top ? 15 : store.depth) && !ctl.stop; page++) {
+          const items = await P.fetchPage(job, page, ctl, offset);
+          if (ctl.stop) break;
+          S.fetched += items.length;
+          if (items.error) {
+            S.errors++;
+            S.fetchErrors.set(items.error, (S.fetchErrors.get(items.error) || 0) + 1);
+          }
+          const fresh = ingest(items);
+          scheduleRender();
+          if (items.more === false || (!fresh && items.more !== true)) break;
+          if (top) {
+            if (items.length && items.every(p => seen.has(p.id))) break;
+            for (const p of items) seen.add(p.id);
+          }
+          offset = items.nextOffset ?? offset + (job.kind === 'cat' ? 1 : 10);
         }
-      }
-    }
-
-    if (!title || typeof title !== 'string') return '';
-    var t = title.trim();
-    var tl = t.toLowerCase();
-
-    var multiBrands = [
-      'cadbury dairy milk',
-      'surf excel',
-      'coca-cola',
-      'thums up',
-      'tata sampann',
-      'tata salt',
-      'tata tea',
-      'dairy milk',
-      'red label',
-      'mother dairy',
-      'paper boat',
-      'raw pressery',
-      'too yumm',
-      'real fruit',
-      'b natural',
-      'brooke bond',
-      'taj mahal',
-      'sleepy owl',
-      'blue tokai',
-      'the whole truth',
-      'whole truth',
-      'open secret',
-      'yoga bar',
-      'wingreens farms',
-      "ching's secret",
-      'chings secret',
-      'top ramen',
-      'wai wai',
-      '24 mantra',
-      'two brothers',
-      'organic india',
-      'forest essentials',
-      'kama ayurveda',
-      'the derma co',
-      "dr. sheth's",
-      'dr sheths',
-      'plum goodness',
-      'head & shoulders',
-      "l'oreal paris",
-      'loreal paris',
-      'godrej no.1',
-      'good knight',
-      'all out',
-      'muscleblaze',
-      'muscle blaze',
-      'optimum nutrition',
-      'fast&up',
-      'comfort after wash',
-      'clinic plus',
-      'country delight',
-      'milky mist',
-      'uncle chipps',
-      'red bull',
-      'mountain dew',
-      'amazon basics',
-      'amazon brand',
-      'american tourister',
-      'mother sparsh'
-    ];
-
-    for (var m = 0; m < multiBrands.length; m++) {
-      var mb = multiBrands[m];
-      if (tl.indexOf(mb) === 0) {
-        return t.slice(0, mb.length).trim();
-      }
-    }
-
-    var cleanTokens = t.split(/\s+/).filter(Boolean);
-    if (cleanTokens.length === 0) return '';
-
-    var first = cleanTokens[0];
-    if (/^\d+%?$/.test(first) && cleanTokens.length > 1) {
-      return first + ' ' + cleanTokens[1];
-    }
-
-    first = first.replace(/[,;:\-\.]*$/, '');
-    return first;
-  }
-
-  // Parse product object from Tez API
-  function parseProduct(y, defaultCat) {
-    if (!y || !y.asin) return null;
-
-    var disc = y.savings && y.savings.percentage ? parseInt(y.savings.percentage, 10) : 0;
-    var bp = y.buyingPrice ? y.buyingPrice.amount : null;
-    var lp = y.listPrice ? y.listPrice.amount : null;
-
-    if (!disc && lp && bp && lp > bp) {
-      disc = Math.round(((lp - bp) / lp) * 100);
-    }
-
-    var img =
-      (y.heroImage && (y.heroImage.mediumResImageUrl || y.heroImage.lowResImageUrl || y.heroImage.highResImageUrl)) ||
-      (y.productImages && y.productImages[0] && (y.productImages[0].lowResImageUrl || y.productImages[0].highResImageUrl)) ||
-      '';
-
-    var rawBrand = extractBrand(y.title, y);
-
-    var categories = [];
-    if (defaultCat && typeof defaultCat === 'string' && defaultCat.trim()) {
-      categories.push(defaultCat.trim());
-    } else {
-      categories.push(inferCategory(y.title || '', ''));
-    }
-
-    return {
-      t: y.title || '',
-      a: y.asin,
-      bp: bp,
-      lp: lp,
-      d: disc,
-      img: img,
-      pz: y.packSize || '',
-      b: rawBrand,
-      c: categories
+      } catch (e) { if (!ctl.stop) S.errors++; }
+      S.done++; scheduleRender();
     };
+    // The first request finds the right data centre; then the workers run in parallel.
+    if (queue.length) await runJob(queue.shift());
+    const worker = async () => { while (queue.length && !ctl.stop) await runJob(queue.shift()); };
+    await Promise.all(Array.from({ length: (typeof P !== 'undefined' && P.workers) || 4 }, worker));
+    if (rq) { clearTimeout(rq); rq = 0; }
+    S.scanning = false; S.tried = true;
+    recordPrices();
+    store.lastScan = Date.now(); save(); render();
+    notify();
+    if (!ctl.stop && !S.products.size && S.fetchErrors.size === 1) { toast(S.fetchErrors.keys().next().value); return; }
+    toast(ctl.stop ? 'Scan stopped' : `Scan complete · ${S.products.size} products` + (S.errors ? ` · ${S.errors} failed` : ''));
   }
 
-  // Parse HTML page from Amazon Now Global Search (/s?i=amazontez)
-  function parseHtmlSearchPage(htmlText) {
-    // Amazon error / bot-check pages contain no products - surface that instead of a blank grid.
-    var lowHtml = (htmlText || '').toLowerCase();
-    if (lowHtml.indexOf('service unavailable') !== -1 || lowHtml.indexOf('rush hour') !== -1) {
-      return { items: [], totalCards: 0, error: 'Amazon returned a 503 Service Unavailable / rush-hour error page instead of search results. Wait a few minutes and retry from a normal browser tab.' };
-    }
-    if (lowHtml.indexOf('robot check') !== -1 || lowHtml.indexOf('enter the characters you see') !== -1 || lowHtml.indexOf('automated access') !== -1) {
-      return { items: [], totalCards: 0, error: 'Amazon showed a robot / CAPTCHA check instead of search results. Open amazon.in normally, complete the check, then retry the search.' };
-    }
-    var doc = new DOMParser().parseFromString(htmlText, 'text/html');
-    var cards = doc.querySelectorAll('div[data-asin]:not([data-asin=""])[data-component-type="s-search-result"]');
-    // Fallback: Amazon sometimes drops data-component-type - accept any div[data-asin] card.
-    if (!cards.length) {
-      cards = doc.querySelectorAll('div[data-asin]:not([data-asin=""])');
-    }
-    var parsed = [];
+  // ───────────────────────── Filtering ─────────────────────────
+  // Unit price: rupees per kg, litre or piece, read from the pack size in the title.
+  const UNITS = { kg: ['kg', 1], kgs: ['kg', 1], g: ['kg', .001], gm: ['kg', .001], gms: ['kg', .001], gram: ['kg', .001], grams: ['kg', .001], l: ['L', 1], ltr: ['L', 1], litre: ['L', 1], liter: ['L', 1], ml: ['L', .001], pc: ['pc', 1], pcs: ['pc', 1], piece: ['pc', 1], pieces: ['pc', 1], unit: ['pc', 1], units: ['pc', 1] };
+  function unitOf(t) {
+    const m = String(t).toLowerCase().match(/(?:(\d+)\s*[x×]\s*)?(\d+(?:\.\d+)?)\s*(kgs?|gms?|grams?|g|ltr|litre|liter|l|ml|pcs?|pieces?|units?)\b/);
+    if (!m || !UNITS[m[3]]) return null;
+    const u = UNITS[m[3]], qty = (m[1] ? +m[1] : 1) * +m[2] * u[1];
+    return qty > 0 ? { base: u[0], qty } : null;
+  }
+  const r1 = n => n < 10 ? '₹' + n.toFixed(1) : $inr(n);
+  function unitLabel(p) {
+    if (!p.unit) return '';
+    const per = p.price / p.unit.qty;
+    if (p.unit.base === 'pc') return r1(per) + ' per piece';
+    return p.unit.qty < 1 ? r1(per / 10) + ' per 100' + (p.unit.base === 'kg' ? ' g' : ' ml') : r1(per) + ' per ' + p.unit.base;
+  }
+  const DISCOUNT_TIERS = [0, 30, 50, 60, 70, 80];
+  const selected = value => [].concat(value || []);
+  const toggle = (value, id) => {
+    const ids = selected(value);
+    return id === '' ? [] : ids.includes(id) ? ids.filter(x => x !== id) : [...ids, id];
+  };
+  const PRICE_BANDS = {
+    under50: ['Under ₹50', 0, 50],
+    under100: ['₹50–99', 50, 100],
+    under200: ['₹100–199', 100, 200],
+    under500: ['₹200–499', 200, 500],
+    above500: ['₹500+', 500, Infinity]
+  };
+  const UNIT_LABELS = { kg: 'Per kg', L: 'Per litre', pc: 'Per piece' };
+  const categoryPathsOf = p => p.categories || [p.cat];
+  const categoriesOf = p => categoryPathsOf(p).map(path => path.split(' › ')[0]);
+  const PRESETS = {
+    big: ['Save ₹100+', p => p.save >= 100],
+    drops: ['Price drops', p => !!p.was],
+    lowest: ['Lowest ever', p => !!p.lowEver]
+  };
+  // Price history: a few points per product, kept only in this browser.
+  store.hist = store.hist || {};
+  store.favAt = store.favAt || {};
+  function recordPrices() {
+    const now = Date.now(), h = store.hist;
+    S.products.forEach(p => {
+      store.prices[p.id] = p.price;
+      if (store.list[p.id]) (store._cache ||= {})[p.id] = p;
+      const a = h[p.id] || (h[p.id] = []), last = a[a.length - 1];
+      if (!last || last[1] !== p.price || now - last[0] > 864e5) { a.push([now, p.price]); if (a.length > 10) a.shift(); }
+    });
+    const ks = Object.keys(h); if (ks.length > 2500) ks.slice(0, ks.length - 2500).forEach(k => delete h[k]);
+    const ps = Object.keys(store.prices); if (ps.length > 6000) ps.slice(0, ps.length - 6000).forEach(k => delete store.prices[k]);
+  }
+  const score = p => p.disc + Math.min(30, p.save / 8);
+  const SORTS = {
+    score: ['Best deal', (a, b) => score(b) - score(a)],
+    disc: ['Highest discount', (a, b) => b.disc - a.disc || b.save - a.save],
+    save: ['Biggest saving ₹', (a, b) => b.save - a.save],
+    pasc: ['Price: low → high', (a, b) => a.price - b.price],
+    pdesc: ['Price: high → low', (a, b) => b.price - a.price],
+    unit: ['Unit price: low → high', (a, b) => {
+      if (!a.unit || !b.unit) return Number(!!b.unit) - Number(!!a.unit);
+      return a.unit.base.localeCompare(b.unit.base) || a.price / a.unit.qty - b.price / b.unit.qty;
+    }],
+    name: ['Name A–Z', (a, b) => a.title.localeCompare(b.title)]
+  };
+  function hasUnitPrices() {
+    for (const p of S.products.values()) if (p.unit?.base in UNIT_LABELS) return true;
+    return false;
+  }
+  function effectiveSort(hasUnits) {
+    if (store.sort === 'unit' && !(hasUnits ?? hasUnitPrices())) return 'score';
+    return SORTS[store.sort] ? store.sort : 'disc';
+  }
+  function filtered() {
+    const q = S.q.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const fav = new Set(store.favs), hid = new Set(store.hidden);
+    const discounts = selected(store.discountBands);
+    const prices = selected(store.priceBand).map(id => PRICE_BANDS[id]).filter(Boolean);
+    const categories = selected(S.cat);
+    const out = [];
+    S.products.forEach(p => {
+      if (hid.has(p.id)) return;
+      if (store.stockOnly && !p.inStock) return;
+      if (p.disc < store.minDisc) return;
+      if (discounts.length && !discounts.some(lo => p.disc >= lo && p.disc < (DISCOUNT_TIERS[DISCOUNT_TIERS.indexOf(lo) + 1] ?? 101))) return;
+      if (store.maxPrice && p.price > store.maxPrice) return;
+      if (prices.length && !prices.some(([, lo, hi]) => p.price >= lo && p.price < hi)) return;
+      if (S.unitBase && p.unit?.base !== S.unitBase) return;
+      if (S.brand && p.brand !== S.brand) return;
+      if (categories.length && !categoriesOf(p).some(c => categories.includes(c))) return;
+      if ((S.favOnly || S.tab === 'saved') && !fav.has(p.id)) return;
+      if (S.newOnly && !p.isNew && !p.was) return;
+      if (S.preset && !PRESETS[S.preset][1](p)) return;
+      if (q.length) { const t = [p.title, p.brand, ...categoryPathsOf(p)].join(' ').toLowerCase(); if (!q.every(w => t.includes(w))) return; }
+      out.push(p);
+    });
+    return out.sort(SORTS[effectiveSort()][1]);
+  }
 
-    for (var i = 0; i < cards.length; i++) {
-      var card = cards[i];
-      var asin = card.getAttribute('data-asin');
-      if (!asin) continue;
+  // ───────────────────────── UI ─────────────────────────
+  const PLATFORM = 'Amazon Now';
+  const STORE_URL = 'https://www.amazon.in/tez/browse/home';
+  const host = document.createElement('div');
+  host.id = 'fkm-host';
+  host.style.cssText = 'all:initial;position:fixed;inset:0;z-index:2147483647;display:none';
+  const root = host.attachShadow({ mode: 'open' });
+  const ICONS = {
+    search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
+    moon: '<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>',
+    sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+    bag: '<path d="M6 7h12l1 13H5L6 7z"/><path d="M9 7a3 3 0 0 1 6 0"/>',
+    x: '<path d="M18 6 6 18M6 6l12 12"/>',
+    menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
+    heart: '<path d="M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1-1.1a5.5 5.5 0 0 0-7.8 7.8l1 1.1L12 21l7.8-7.5 1-1.1a5.5 5.5 0 0 0 0-7.8z"/>',
+    plus: '<path d="M12 5v14M5 12h14"/>',
+    check: '<path d="M20 6 9 17l-5-5"/>',
+    eyeoff: '<path d="M9.9 4.2A10 10 0 0 1 12 4c7 0 10 8 10 8a17 17 0 0 1-2.2 3.2M6.6 6.6C3.6 8.6 2 12 2 12s3 8 10 8a9.7 9.7 0 0 0 5.4-1.6"/><path d="M14.1 14.1a3 3 0 1 1-4.2-4.2"/><path d="m2 2 20 20"/>',
+    download: '<path d="M12 3v12M7 10l5 5 5-5M5 21h14"/>',
+    copy: '<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>',
+    bell: '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.9 1.9 0 0 0 3.4 0"/>',
+    send: '<path d="m22 2-7 20-4-9-9-4z"/><path d="M22 2 11 13"/>',
+    scan: '<path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/>',
+    stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
+    grid: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
+    list: '<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>',
+    sliders: '<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>',
+    tag: '<path d="M20.6 13.4 13.4 20.6a2 2 0 0 1-2.8 0L3 13V3h10l7.6 7.6a2 2 0 0 1 0 2.8z"/><circle cx="7.5" cy="7.5" r="1.5"/>',
+    ext: '<path d="M14 3h7v7M10 14 21 3M19 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5"/>',
+    arrowdown: '<path d="M12 4v13M6.5 11.5 12 17l5.5-5.5"/><path d="M6 21h12"/>',
+    info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>',
+    star: '<path d="m12 3 2.7 5.6 6.1.9-4.4 4.3 1 6.1-5.4-2.9-5.4 2.9 1-6.1-4.4-4.3 6.1-.9z"/>'
+  };
+  const ic = (n, s) => `<svg class="i" viewBox="0 0 24 24" width="${s || 18}" height="${s || 18}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[n]}</svg>`;
+  const CSS = `
+:host{all:initial}
+*{box-sizing:border-box;margin:0}
+.app{--bg:#f6f8f7;--sf:#fff;--sf2:#edf2ef;--tx:#14251e;--mt:#52655b;--bd:#dce6df;--pr:#046b42;--pr2:#045536;--ac:#058552;--on:#fff;--hd:#fff;--ok:#046b42;--hot:#b42437;--sel:#e8f6ee;--wash:#ebf7ef;--im:#f8faf9;
+ position:absolute;inset:0;background:var(--bg);color:var(--tx);font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",sans-serif;display:flex;flex-direction:column;-webkit-font-smoothing:antialiased}
+.app.dark{--bg:#10171d;--sf:#182229;--sf2:#223039;--tx:#eaf0f4;--mt:#a8b7c4;--bd:#35434d;--pr:#a4cbff;--pr2:#c3ddff;--ac:#087448;--hd:#182229;--ok:#80d6ac;--hot:#ff9ba6;--sel:#203952;--wash:#173b2d;--im:#e7ebea}
+button,input,select{font:inherit;color:inherit}
+button{cursor:pointer;border:0;background:none}
+:focus-visible{outline:2px solid var(--pr);outline-offset:2px}
+.i{display:block;flex:none}
+header{display:flex;align-items:center;gap:8px;padding:0 22px;height:62px;flex:none;background:var(--hd);color:var(--tx);position:relative;border-bottom:1px solid var(--bd)}
+.logo{display:flex;align-items:center;gap:11px;white-space:nowrap;margin-right:6px}
+.logo .mk{width:38px;height:38px;border-radius:11px;background:var(--ac);color:var(--on);display:grid;place-items:center;flex:none}
+.logo b{display:block;font-weight:800;font-size:16px;letter-spacing:-.3px;line-height:1.15}
+.logo small{display:block;color:var(--mt);font-weight:600;font-size:11px;line-height:1.3;margin-top:3px}
+.flag{font-size:10.5px;font-weight:800;background:var(--sf2);border-radius:5px;padding:0 6px;letter-spacing:.03em;text-transform:uppercase}
+.search{flex:1;max-width:540px;min-width:140px;position:relative;display:flex;align-items:center}
+.search .i{position:absolute;left:13px;color:#7a808c;pointer-events:none}
+.search input{width:100%;height:38px;border:1px solid var(--bd);border-radius:8px;padding:0 40px;background:var(--bg);font-size:14px}
+.search button{position:absolute;right:4px;height:30px;width:30px;display:grid;place-items:center;background:var(--sel);color:var(--pr);border-radius:6px}
+.search button .i{position:static;color:inherit}
+.search input:focus{border-color:var(--pr);background:var(--sf)}
+.search input::placeholder{color:#8a8f9b}
+.search kbd{position:absolute;right:10px;color:var(--mt);background:var(--sf);border:1px solid var(--bd)}
+.sp{flex:1}
+.ib,.hb,.sb{height:38px;border-radius:8px;display:inline-flex;align-items:center;justify-content:center;gap:7px;font-weight:700;font-size:13px;white-space:nowrap;position:relative;transition:background .15s}
+.ib{width:38px;background:var(--sf2);color:var(--tx)}
+.hb{padding:0 12px;background:var(--sf2);color:var(--tx)}
+.ib:hover,.hb:hover{background:var(--bd)}
+.sb{padding:0 16px;background:var(--ac);color:var(--on);font-weight:800}
+.sb:hover{filter:brightness(.95)}
+.sb.stop{background:var(--sf2);color:var(--hot)}
+.hb .n{background:var(--ac);color:var(--on);border-radius:99px;padding:0 7px;font-size:11px;font-weight:800;line-height:18px}
+.dot{position:absolute;top:9px;right:9px;width:8px;height:8px;border-radius:50%;background:var(--mt);box-shadow:0 0 0 2px var(--hd)}
+.dot.on{background:#3ddc84}
+.prog{position:absolute;left:0;bottom:0;height:3px;background:var(--ac);transition:width .3s}
+.body{flex:1;display:flex;min-height:0}
+aside{position:absolute;z-index:4;inset:0 auto 0 0;width:min(340px,90%);background:var(--sf);border-right:1px solid var(--bd);overflow:auto;padding:18px 16px 40px;display:flex;flex-direction:column;gap:18px;visibility:hidden;transform:translateX(-105%);transition:transform .2s}
+aside.open{visibility:visible;transform:none}
+.sidehead h3{font-size:16px}
+aside h4{display:flex;align-items:center;gap:8px;font-size:12px;font-weight:800;text-transform:uppercase;letter-spacing:.07em;margin-bottom:12px}
+aside h4 .i{color:var(--pr)}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{display:inline-flex;align-items:center;gap:5px;border:1px solid var(--bd);background:var(--sf);border-radius:99px;padding:5px 10px;font-size:12px;font-weight:650;white-space:nowrap}
+.chip:hover{border-color:var(--pr)}
+.chip.on{background:var(--sel);border-color:var(--pr);color:var(--pr)}
+.row{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.row b{font-weight:800}
+.fld{width:100%;height:38px;padding:0 12px;border:1px solid var(--bd);border-radius:10px;background:var(--bg);outline:0;font-weight:600}
+.fld:focus,select:focus{border-color:var(--pr)}
+.stack{display:flex;flex-direction:column;gap:8px}
+input[type=checkbox]{accent-color:var(--pr);width:16px;height:16px}
+.sw{display:flex;gap:10px;align-items:center;cursor:pointer;font-weight:500}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;background:var(--ac);color:var(--on);border-radius:8px;height:44px;font-weight:750;font-size:14px;width:100%}
+.btn:hover{filter:brightness(.95)}
+.btn.stop{background:var(--tx);color:var(--bg)}
+.btn.ghost{background:var(--sf);color:var(--tx);border:1px solid var(--bd);height:40px;font-size:13.5px;width:auto;padding:0 16px}
+.btn.ghost:hover{border-color:var(--tx);filter:none}
+.btn.full{width:100%}
+.note{color:var(--mt);font-size:12.5px;line-height:1.55}
+.note b{color:var(--tx)}
+.tgcard{border:1px solid var(--bd);border-radius:14px;padding:14px;background:var(--bg)}
+.tgcard.on{border-color:var(--pr)}
+main{flex:1;overflow:auto;padding:22px clamp(14px,3vw,42px) 48px;min-width:0}
+.workspace{max-width:1560px;margin:0 auto}
+.pagehead{display:flex;justify-content:space-between;align-items:flex-end;gap:12px;margin-bottom:14px}
+.eyebrow{display:block;color:var(--pr);font-size:11px;font-weight:750;letter-spacing:.09em;text-transform:uppercase;margin-bottom:2px}
+.pagehead h1{font-size:clamp(23px,3vw,34px);letter-spacing:-.04em;line-height:1.18}
+.count{flex:none;border-radius:6px;padding:4px 9px;background:var(--sel);color:var(--pr);font-size:12px;font-weight:750}
+.refine{display:grid;gap:10px;background:var(--sf);border:1px solid var(--bd);border-radius:10px;padding:12px 14px;margin-bottom:14px;box-shadow:0 1px 3px rgba(16,25,38,.04)}
+.refine .label{font-size:11px;color:var(--mt);font-weight:750;letter-spacing:.035em;text-transform:uppercase}
+.refinerow{display:flex;flex-wrap:wrap;align-items:center;column-gap:18px;row-gap:10px}
+.facet{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;min-width:0}
+.facetmenu{position:relative}
+.facetmenu summary{cursor:pointer;list-style:none}
+.facetmenu summary::-webkit-details-marker{display:none}
+.facetmenu summary::after{content:"⌄";font-size:14px}
+.facetmenu .options{position:absolute;top:calc(100% + 6px);left:0;z-index:3;width:min(224px,75vw);max-height:240px;overflow:auto;padding:9px;background:var(--sf);border:1px solid var(--bd);border-radius:12px;box-shadow:0 8px 24px #0002}
+.facet select,.facet .chip{height:32px}
+select{border:1px solid var(--bd);border-radius:7px;background:var(--sf);padding:0 8px;font-size:12px;font-weight:600;max-width:175px}
+.refine .reset{color:var(--pr);font-size:12px;font-weight:750;margin-left:auto}
+.reset:hover{text-decoration:underline}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(168px,1fr));gap:10px}
+.grid.list{grid-template-columns:1fr;gap:10px}
+.card{background:var(--sf);border:1px solid var(--bd);border-radius:9px;overflow:hidden;display:flex;flex-direction:column;position:relative;transition:transform .15s,box-shadow .15s}
+.card:hover{transform:translateY(-2px);box-shadow:0 5px 14px rgba(16,18,24,.10)}
+.card.oos .im,.card.oos .inf{opacity:.5}
+.list .card{flex-direction:row}.list .card:hover{transform:none}
+.list .im{width:110px;height:110px;flex:none;aspect-ratio:auto}
+.im{height:116px;background:var(--im);color:#546473;position:relative;display:grid;place-items:center;padding:8px}
+.im img{width:100%;height:100%;min-height:0;object-fit:contain}
+.dc{position:absolute;left:8px;top:8px;display:grid;justify-items:center;line-height:1.05;background:#058552;color:#fff;border-radius:5px;font-size:13px;font-weight:800;padding:5px 7px}
+.dc small{font-size:9px;font-weight:700;letter-spacing:.08em}
+.tg{display:inline-flex;align-items:center;gap:3px;background:var(--sel);color:var(--pr);border-radius:4px;font-size:10px;font-weight:800;white-space:nowrap;padding:2px 5px}
+.fv{position:absolute;top:8px;right:8px;width:30px;height:30px;border-radius:7px;background:var(--sf);color:var(--mt);display:grid;place-items:center;border:1px solid var(--bd)}
+.fv:hover{color:var(--hot)}
+.fv.on{color:var(--hot)}.fv.on svg{fill:currentColor}
+.inf{padding:9px 10px 10px;display:flex;flex-direction:column;gap:4px;flex:1;min-width:0}
+.brandline{display:flex;justify-content:space-between;align-items:center;gap:4px;min-height:18px}
+.brand{font-size:10px;color:var(--mt);font-weight:800;letter-spacing:.05em;text-transform:uppercase;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ti{font-size:13px;font-weight:700;line-height:1.35;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;color:var(--tx);text-decoration:none}
+a.ti:hover{color:var(--pr)}
+.ct{font-size:11px;color:var(--mt);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pr{display:flex;align-items:baseline;gap:6px;flex-wrap:wrap;margin-top:2px}
+.pr b{font-size:19px;font-weight:800;letter-spacing:-.55px}
+.pr s{color:var(--mt);font-size:12px}
+.sv{font-size:11.5px;color:var(--ok);font-weight:750}
+.sv i{font-style:normal;color:var(--hot)}
+.was{font-size:12px;color:var(--mt)}
+.acts{display:flex;gap:6px;margin-top:auto;padding-top:6px}
+.acts button{flex:1;min-width:0;height:32px;border-radius:6px;font-size:12px;font-weight:750;background:var(--wash);color:var(--ok);display:inline-flex;align-items:center;justify-content:center;gap:5px}
+.acts button:hover,.acts .add.in{background:var(--ac);color:var(--on)}
+.acts .hide{flex:none;width:32px;background:var(--sf2);color:var(--mt)}
+.acts .hide:hover{background:var(--bd);color:var(--tx)}
+.empty{color:var(--mt);background:var(--sf);border:1px solid var(--bd);border-radius:9px;padding:42px 20px;text-align:center;display:flex;flex-direction:column;align-items:center;gap:6px}
+.empty .ei{width:56px;height:56px;border-radius:16px;background:var(--sf2);color:var(--pr);display:grid;place-items:center;margin-bottom:8px}
+.empty b{display:block;color:var(--tx);font-size:18px;font-weight:800}
+.drawer{position:absolute;top:0;right:0;bottom:0;width:min(420px,100%);background:var(--sf);display:flex;flex-direction:column;transform:translateX(105%);transition:transform .22s;z-index:5;box-shadow:-16px 0 40px rgba(0,0,0,.16)}
+.drawer.open{transform:none}
+.drawer header{gap:10px}
+.drawer header b{flex:1;display:flex;align-items:center;gap:10px;font-size:17px;font-weight:800}
+.dl{flex:1;overflow:auto;padding:6px 20px}
+.li{display:flex;gap:12px;align-items:center;padding:14px 0;border-bottom:1px solid var(--bd)}
+.li img{width:52px;height:52px;border-radius:10px;object-fit:cover;background:var(--sf2)}
+.li div{flex:1;min-width:0;font-size:13px}.li .ti{-webkit-line-clamp:1;font-size:13.5px}
+.li s{color:var(--mt);font-size:12px;margin-left:6px}
+.qty{display:flex;align-items:center;gap:8px;font-weight:800}.qty button{width:30px;height:30px;border-radius:9px;background:var(--sf2);display:grid;place-items:center}
+.df{padding:18px 20px;border-top:1px solid var(--bd);display:flex;flex-direction:column;gap:10px}
+.df .tot{font-size:24px;font-weight:800;letter-spacing:-.6px}
+.toast{position:absolute;left:50%;bottom:24px;transform:translateX(-50%) translateY(80px);background:var(--tx);color:var(--bg);padding:12px 18px;border-radius:12px;opacity:0;transition:.2s;pointer-events:none;z-index:9;max-width:90%;font-weight:600}
+.toast.on{transform:translateX(-50%);opacity:1}
+kbd{border:1px solid var(--bd);border-radius:5px;padding:0 5px;font-size:11px;font-weight:700}
+.tg.low{background:var(--wash);color:var(--ok)}
+.up{font-size:12px;color:var(--mt);font-weight:600}
+.hist{display:flex;align-items:center;gap:8px;font-size:11.5px;color:var(--mt);font-weight:600;margin-top:2px}
+.hist svg{flex:none}
+.watch{background:var(--sf);border:1px solid var(--bd);border-radius:16px;padding:14px 16px;margin-bottom:18px}
+.wh{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}
+.wh b{display:flex;align-items:center;gap:8px;font-weight:800}.wh b .i{color:var(--hot);fill:var(--hot)}
+.wh span{color:var(--mt);font-size:12.5px;font-weight:600}
+.wl{display:flex;gap:10px;overflow-x:auto;padding-bottom:4px}
+.mini{flex:none;width:230px;display:flex;gap:10px;align-items:center;border:1px solid var(--bd);border-radius:12px;padding:8px;text-decoration:none;color:inherit;background:var(--bg)}
+.mini img{width:48px;height:48px;border-radius:9px;object-fit:cover;background:var(--sf2)}
+.mini div{min-width:0;font-size:12.5px}.mini .ti{-webkit-line-clamp:1;font-size:13px}
+.mini em{font-style:normal;font-weight:700;font-size:11.5px}.mini .dn{color:var(--ok)}.mini .upx{color:var(--hot)}.mini .eq{color:var(--mt)}
+.check{max-width:520px;margin:40px auto;background:var(--sf);border:1px solid var(--bd);border-radius:20px;padding:24px}
+.check h3{font-size:19px;font-weight:800;margin-bottom:14px;letter-spacing:-.3px}
+.scan-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}
+.scan-actions .btn{width:auto;padding:0 14px;height:40px}
+.scan-help{margin-top:16px;color:var(--mt);font-size:12px}
+.scan-help summary{cursor:pointer;padding:5px 0}
+.ck{display:flex;gap:12px;padding:10px 0;border-top:1px solid var(--bd)}
+.ck>span{width:26px;height:26px;border-radius:8px;display:grid;place-items:center;flex:none}
+.ck.ok>span{background:color-mix(in srgb,var(--ok) 16%,var(--sf));color:var(--ok)}
+.ck.no>span{background:color-mix(in srgb,var(--hot) 16%,var(--sf));color:var(--hot)}
+.ck.q>span{background:var(--sf2);color:var(--mt)}
+.ck b{font-weight:700}.ck p{color:var(--mt);font-size:12.5px;margin-top:2px}
+.tabs{display:flex;align-items:center;gap:6px;margin-bottom:12px;flex-wrap:wrap;border-bottom:1px solid var(--bd)}
+.tabs button{height:35px;padding:0 12px;border-bottom:2px solid transparent;font-weight:700;font-size:13px;color:var(--mt)}
+.tabs button.on{color:var(--pr);border-color:var(--pr)}
+.live{display:inline-flex;align-items:center;gap:6px;margin-left:auto;font-size:12.5px;font-weight:700;color:var(--pr)}
+.live .i{animation:spin 1s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}
+.sec{margin-bottom:28px}
+.sh{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin-bottom:12px}
+.sh h3{font-size:18px;font-weight:800;letter-spacing:-.3px}
+.sh span{color:var(--mt);font-size:12.5px;font-weight:600}
+.mob{display:none}
+.picker{position:absolute;z-index:7;left:50%;top:50%;transform:translate(-50%,-50%);width:min(580px,calc(100% - 24px));max-height:calc(100% - 40px);display:flex;flex-direction:column;background:var(--sf);border-radius:20px;box-shadow:0 24px 70px rgba(0,0,0,.3);overflow:hidden;animation:fade .15s}
+.ph{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:18px 20px;border-bottom:1px solid var(--bd)}
+.ph b{display:block;font-size:18px;font-weight:800;letter-spacing:-.3px}.ph small{color:var(--mt);font-size:12.5px;font-weight:600}
+.ib.soft{background:var(--sf2);color:var(--tx)}.ib.soft:hover{background:var(--bd)}
+.pb{padding:18px 20px;overflow:auto}.pb .chip{padding:7px 13px;font-size:13px}
+.pf{display:flex;gap:10px;padding:14px 20px calc(14px + env(safe-area-inset-bottom));border-top:1px solid var(--bd)}.pf .btn{flex:1;width:auto}.pf .btn.ghost{flex:0 0 auto;height:46px}
+.btn[disabled]{opacity:.45;pointer-events:none}
+.tgb .dot{top:7px;right:7px}
+.tgt{display:flex;align-items:center;gap:12px}
+.tgi{width:42px;height:42px;border-radius:12px;background:#229ed9;color:#fff;display:grid;place-items:center;flex:none}
+.ph small.ok{color:var(--ok)}
+.tgs{list-style:none;padding:0;margin:0 0 16px;counter-reset:t;display:flex;flex-direction:column;gap:14px}
+.tgs li{counter-increment:t;position:relative;padding-left:40px;display:flex;flex-direction:column;gap:6px}
+.tgs li:before{content:counter(t);position:absolute;left:0;top:-1px;width:28px;height:28px;border-radius:9px;background:var(--sel);color:var(--pr);font-weight:800;font-size:13px;display:grid;place-items:center}
+.tgs b{font-weight:800}.tgs span{color:var(--mt);font-size:13px}
+.tgs code{font:12px ui-monospace,Menlo,monospace;background:var(--sf2);border-radius:5px;padding:0 5px}
+.tlink{align-self:flex-start;display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 13px;border-radius:99px;background:#229ed9;color:#fff;font-weight:700;font-size:12.5px;text-decoration:none}
+.tlink:hover{background:#1c8bc0}
+.scrim{position:absolute;inset:0;background:rgba(10,12,16,.45);z-index:4;animation:fade .2s}.scrim.side{z-index:3}@keyframes fade{from{opacity:0}}
+.body{position:relative}
+@media(max-width:900px){
+ .mob{display:flex}
+ header{padding:10px 12px;gap:8px;height:auto;flex-wrap:wrap}
+ .logo{margin-right:0;min-width:0;flex:1 1 0;overflow:hidden}.logo>div{min-width:0;overflow:hidden}header .sp{display:none}.logo small,.logo .mk,.search kbd,.hb .lb,.sb .lb,header [data-act=theme].ib{display:none}
+ .logo b{font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+ .ib,.hb,.sb{height:38px}.ib{width:38px}.hb,.sb{padding:0 11px}
+ .search{order:9;flex-basis:100%;max-width:none;min-width:0}.search input{height:40px}
+ main{padding:14px 12px 40px}
+ .refine{padding:8px 10px;gap:8px}.refinerow{gap:8px 12px}.facet{gap:4px 6px}.facet .chip{padding:4px 7px}.facet .label{font-size:10px}.facet select{max-width:142px}
+ .facetmenu .options{position:static;margin-top:4px;max-width:100%;box-shadow:none}
+ .grid{grid-template-columns:repeat(auto-fill,minmax(min(152px,46%),1fr));gap:8px}
+ .tabs{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none}.tabs::-webkit-scrollbar{display:none}.tabs button{flex:0 0 auto;height:35px;padding:0 10px}.live{flex:0 0 auto}
+ .sh h3{font-size:16px}.sec{margin-bottom:22px}
+ .card:hover{transform:none;box-shadow:none}.im{height:106px}
+ .inf{padding:8px}.ti{font-size:12px}.pr b{font-size:16px}.pr s{font-size:11px}
+ .dc{font-size:11px;padding:4px 5px;left:6px;top:6px}.fv{width:28px;height:28px;top:6px;right:6px}
+ .list .im{width:88px;height:88px}
+ .check{margin:20px 0;padding:18px}
+ .picker{top:auto;bottom:0;left:0;transform:none;width:100%;max-height:88%;border-radius:20px 20px 0 0}
+ .toast{bottom:calc(16px + env(safe-area-inset-bottom))}
+}
+`;
+  root.innerHTML = '<style>' + CSS + '</style><div class="app" id="app"></div>';
+  const app = root.getElementById('app');
 
-      // Skip sponsored cards
-      if (card.querySelector('.puis-sponsored-label-text, [data-component-type="sp-sponsored-result"]')) {
+  let sideOpen = false;
+  const chip = (act, id, label, selected) => `<button class="chip${selected ? ' on' : ''}" data-act="${act}" data-id="${esc(id)}" aria-pressed="${selected}">${esc(label)}</button>`;
+  const groupChip = g => chip('grp', g.id, g.name, store.groups.includes(g.id));
+  function scanUI() {
+    return `<div><h4>${ic('scan', 15)}Scan</h4>
+  ${P.locUI(store, esc)}
+  <p class="note" style="margin-top:6px">Category scans check the aisles you choose.</p></div>
+ ${S.scanning ? `<button class="btn stop" data-act="stop">${ic('stop')}Stop scan</button>` : `<button class="btn" data-act="scan">${ic('scan')}Scan categories</button>`}`;
+  }
+  // Asked before every scan: which categories, and how deep.
+  function pickerUI() {
+    const n = store.groups.length;
+    return `<div class="scrim" data-act="pclose" style="z-index:6"></div><div class="picker" role="dialog" aria-label="Choose what to scan">
+ <div class="ph"><div><b>What should Hunter scan?</b><small>${esc(PLATFORM)} · pick one or more categories</small></div><button class="ib soft" data-act="pclose" title="Close">${ic('x')}</button></div>
+ <div class="pb"><div class="chips">${GROUPS.map(groupChip).join('')}</div>
+  <div class="row" style="margin-top:12px;justify-content:flex-start;gap:6px"><button class="chip" data-act="all">Select all</button><button class="chip" data-act="none">Clear</button></div>
+  <label class="row" style="margin-top:16px"><span>Pages per category</span><select data-in="depth">${[1, 2, 3, 4, 5].map(n => `<option${store.depth === n ? ' selected' : ''}>${n}</option>`).join('')}</select></label>
+  <p class="note" style="margin-top:4px">More pages find more deals but take longer.</p></div>
+ <div class="pf"><button class="btn ghost" data-act="pclose">Cancel</button><button class="btn" data-act="pstart" ${n ? '' : 'disabled'}>${ic('scan')}Scan ${n} ${n === 1 ? 'category' : 'categories'}</button></div></div>`;
+  }
+  function openPicker() {
+    if (OFFSITE) { toast('Open ' + PLATFORM + ' to fetch live deals.'); return; }
+    if (typeof captureUI === 'function') { autoScroll(); return; }
+    if (S.scanning) return;
+    sideOpen = false; S.pick = true; render();
+  }
+  // Telegram setup, opened from the header.
+  function tgModal() {
+    const t = store.tg, ready = tgReady();
+    const status = ready ? (t.on ? 'Connected · alerts on' : 'Connected · alerts off') : 'Not set up yet · about 2 minutes';
+    return `<div class="scrim" data-act="tgclose" style="z-index:6"></div><div class="picker" role="dialog" aria-label="Telegram alerts">
+ <div class="ph"><div class="tgt"><span class="tgi">${ic('send', 20)}</span><div><b>Telegram alerts</b><small class="${ready && t.on ? 'ok' : ''}">${status}</small></div></div><button class="ib soft" data-act="tgclose" title="Close">${ic('x')}</button></div>
+ <div class="pb">
+  <ol class="tgs">
+   <li><b>Create a bot</b><span>Open BotFather, send <code>/newbot</code>, follow the prompts and copy the token.</span><a class="tlink" href="https://t.me/BotFather" target="_blank" rel="noopener">${ic('ext', 14)}Open @BotFather</a></li>
+   <li><b>Press Start in your new bot</b><span>So it is allowed to message you.</span></li>
+   <li><b>Get your chat ID</b><span>Userinfobot replies with a number: that is your chat ID.</span><a class="tlink" href="https://t.me/userinfobot" target="_blank" rel="noopener">${ic('ext', 14)}Open @userinfobot</a></li>
+   <li><b>Paste both here</b>
+    <input class="fld" type="password" data-in="tgToken" placeholder="Bot token" value="${esc(tgToken)}" autocomplete="off">
+    <input class="fld" data-in="tgChat" placeholder="Chat ID" value="${esc(t.chat)}" autocomplete="off" inputmode="numeric"></li>
+  </ol>
+  <div class="tgcard ${t.on ? 'on' : ''} stack">
+   <label class="sw"><input type="checkbox" data-in="tgOn" ${t.on ? 'checked' : ''}> <b>Send deals to Telegram</b></label>
+   <label class="row" style="margin-top:4px"><span>Alert from (%)</span><input class="fld" style="width:96px" type="number" min="20" max="90" value="${t.minDisc}" data-in="tgMin"></label>
+   <label class="sw"><input type="checkbox" data-in="tgDrops" ${t.drops ? 'checked' : ''}> Any price drop</label>
+   <label class="sw"><input type="checkbox" data-in="tgWatch" ${t.watch ? 'checked' : ''}> Saved items that get cheaper</label>
+  </div>
+  <p class="note" style="margin-top:12px">Alerts go out after each scan. Each deal is sent once, and again only if it gets cheaper. The token is not saved; re-enter it after reloading the page. If the test fails on this store, install the userscript.</p>
+ </div>
+ <div class="pf"><button class="btn ghost" data-act="tgtest">${ic('send', 16)}Send test</button><button class="btn" data-act="tgclose">Done</button></div></div>`;
+  }
+  function sidebar() {
+    return `<aside id="workspace-tools" class="${sideOpen ? 'open' : ''}" aria-label="Tools and settings">
+ <div class="row sidehead"><h3>Tools and settings</h3><button class="ib soft" data-act="side" aria-label="Close tools">${ic('x', 17)}</button></div>
+ <div class="mob" style="gap:8px;flex-wrap:wrap"><button class="chip" data-act="theme">${ic('moon', 14)}Theme</button><button class="chip" data-act="tgopen">${ic('send', 14)}Telegram ${store.tg.on && tgReady() ? 'on' : 'off'}</button></div>
+ ${typeof captureUI === 'function' && !OFFSITE ? captureUI() : scanUI()}
+ <div><h4>${ic('sliders', 15)}Custom deal filters</h4>
+  <label class="row"><span>Min discount (%)</span><input class="fld" style="width:100px" type="number" min="0" max="100" value="${store.minDisc}" data-in="minDisc"></label>
+  <label class="row" style="margin-top:8px"><span>Max price (₹)</span><input class="fld" style="width:100px" type="number" min="0" step="any" placeholder="Any" value="${store.maxPrice || ''}" data-in="maxPrice"></label>
+  ${[...S.products.values()].some(p => p.inStock === false) ? `<label class="sw" style="margin-top:16px"><input type="checkbox" data-in="stockOnly" ${store.stockOnly ? 'checked' : ''}> In stock only</label>` : ''}
+  <label class="sw" style="margin-top:16px"><input type="checkbox" data-in="favOnly" ${S.favOnly ? 'checked' : ''}> Saved only</label>
+  <label class="sw" style="margin-top:10px"><input type="checkbox" data-in="newOnly" ${S.newOnly ? 'checked' : ''}> New or price dropped</label></div>
+ <div><h4>${ic('download', 15)}Export</h4><div class="chips"><button class="chip" data-act="csv">${ic('download', 14)}CSV</button><button class="chip" data-act="json">${ic('download', 14)}JSON</button><button class="chip" data-act="selftest">${ic('check', 14)}Self-test</button><button class="chip" data-act="copyall">${ic('copy', 14)}Copy top 20</button><button class="chip" data-act="unhide">${ic('eyeoff', 14)}Unhide (${store.hidden.length})</button></div>
+  <p class="note" style="margin-top:14px"><kbd>/</kbd> search &nbsp;<kbd>S</kbd> scan &nbsp;<kbd>Esc</kbd> close</p></div>
+</aside>`;
+  }
+  function spark(p) {
+    const pts = (store.hist[p.id] || []).map(x => x[1]);
+    if (pts[pts.length - 1] !== p.price) pts.push(p.price);
+    if (pts.length < 2) return '';
+    const lo = Math.min(...pts), hi = Math.max(...pts), w = 64, h = 18, n = pts.length - 1;
+    const xy = pts.map((v, i) => [Math.round(i / n * w), hi === lo ? h / 2 : Math.round(2 + (hi - v) / (hi - lo) * (h - 4))]);
+    const last = xy[xy.length - 1];
+    return `<div class="hist"><svg width="${w + 4}" height="${h}" viewBox="-2 0 ${w + 4} ${h}"><polyline points="${xy.map(a => a.join(',')).join(' ')}" fill="none" stroke="var(--pr)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/><circle cx="${last[0]}" cy="${last[1]}" r="2.6" fill="var(--pr)"/></svg>Low ${$inr(lo)} · high ${$inr(hi)}</div>`;
+  }
+  function offsiteCard() {
+    return `<div class="check"><h3>Open ${esc(PLATFORM)} to see live deals</h3><p class="note" style="font-size:14px">PriceDrop Hunter reads live prices inside your own ${esc(PLATFORM)} tab, so it can only fetch deals there.</p><p class="note" style="font-size:14px;margin-top:8px"><b>Userscript installed?</b> Hunter opens by itself on the store. <b>Using the bookmark?</b> After the store opens, tap your PriceDrop Hunter bookmark again on that page.</p><a class="btn" href="${STORE_URL}#pricedrop" target="_blank" rel="noopener" style="margin-top:16px;text-decoration:none">${ic('ext')}Open ${esc(PLATFORM)}</a></div>`;
+  }
+  function scanStatus() {
+    const reasons = [...S.fetchErrors].map(([reason, count]) => esc(reason) + (count > 1 ? ` (×${count})` : ''));
+    const result = S.products.size ? S.scanMode === 'top' ? '; some search results could not be loaded.' : `; ${S.errors} ${S.errors === 1 ? 'category failed' : 'categories failed'}.` : '.';
+    return `<p class="note" style="background:var(--bg);border:1px solid var(--bd);border-radius:12px;padding:12px 14px;margin-bottom:14px">Last scan fetched <b>${S.fetched} product${S.fetched === 1 ? '' : 's'}</b>${result}${reasons.length ? `<br><b>Fetch problem${reasons.length === 1 ? '' : 's'}:</b><br>${reasons.join('<br>')}` : '<br>Amazon returned no products. Check your Amazon Now delivery address, or try the other scan mode.'}</p>`;
+  }
+  function checklist() {
+    const capture = typeof captureUI === 'function';
+    const loc = typeof fkLocCheck === 'function' ? fkLocCheck() : (typeof P !== 'undefined' && P.locCheck ? P.locCheck() : null);
+    const rows = [
+      [true, 'You are on ' + PLATFORM, ''],
+      [loc, 'Delivery location set', loc === false ? 'Set your delivery address on ' + PLATFORM + ', then reopen Hunter.' : 'Make sure your delivery address is set on ' + PLATFORM + '.'],
+      [typeof GM_xmlhttpRequest === 'function' ? true : null, 'Userscript installed', 'Optional. Recommended for reliable Telegram alerts.'],
+      [tgReady() ? true : null, 'Telegram connected', 'Optional. Press Telegram in the top bar to connect your bot.']
+    ];
+    return `<div class="check"><span class="eyebrow">Amazon Now</span><h3>Find the biggest discounts</h3>
+ ${S.tried ? scanStatus() : '<p class="note">Search Amazon Now across the store, or scan only the categories you choose.</p>'}
+ <div class="scan-actions"><button class="btn" data-act="${capture ? 'scan' : 'top'}">${ic('scan')}${capture ? 'Auto-scroll page' : 'Fetch top discounts'}</button>${capture ? '' : '<button class="btn ghost" data-act="scan">Scan categories</button>'}</div>
+ <details class="scan-help"><summary>Delivery setup &amp; help</summary>${rows.map(([ok, t, hint]) => `<div class="ck ${ok ? 'ok' : ok === false ? 'no' : 'q'}"><span>${ic(ok ? 'check' : ok === false ? 'x' : 'info', 15)}</span><div><b>${t}</b>${!ok && hint ? `<p>${hint}</p>` : ''}</div></div>`).join('')}</details></div>`;
+  }
+  function card(p, fav, qtyMap) {
+    const inList = qtyMap[p.id];
+    const status = p.lowEver ? `<span class="tg low">${ic('star', 11)}Lowest ever</span>` : p.was ? `<span class="tg">${ic('arrowdown', 11)}Price drop</span>` : p.isNew ? '<span class="tg">New</span>' : '';
+    return `<article class="card ${p.inStock ? '' : 'oos'}">
+ <div class="im">${p.img ? `<img src="${esc(p.img)}" alt="" loading="lazy">` : ic('bag', 26)}
+  <span class="dc">${p.disc}% <small>OFF</small></span>
+  <button class="fv ${fav ? 'on' : ''}" data-act="fav" data-id="${esc(p.id)}" aria-label="Save deal" aria-pressed="${fav}" title="${fav ? 'Saved' : 'Save'}">${ic('heart', 16)}</button></div>
+ <div class="inf"><div class="brandline"><span class="brand">${esc(p.brand)}</span>${status}</div>
+  <a class="ti" ${p.url ? `href="${esc(p.url)}" target="_blank" rel="noopener"` : ''}>${esc(p.title)}</a>
+  <div class="ct">${esc(p.cat)}</div>
+  <div class="pr"><b>${$inr(p.price)}</b><s>${$inr(p.mrp)}</s></div>
+  <div class="sv">Save ${$inr(p.save)}${p.inStock ? '' : ' · <i>Out of stock</i>'}</div>
+  ${p.unit ? `<div class="up">${unitLabel(p)}</div>` : ''}
+  ${spark(p)}
+  <div class="acts"><button class="add ${inList ? 'in' : ''}" data-act="add" data-id="${esc(p.id)}">${inList ? ic('check', 16) + 'In list · ' + inList : ic('plus', 16) + 'Add to list'}</button><button class="hide" data-act="hide" data-id="${esc(p.id)}" title="Hide">${ic('eyeoff', 16)}</button></div></div></article>`;
+  }
+  const byDisc = (a, b) => b.disc - a.disc || b.save - a.save;
+  function bestView(list) {
+    if (!list.length) return '';
+    return `<section class="sec"><div class="sh"><h3>Biggest discounts right now</h3><span>Highest discount first</span></div>${dealGrid(list.slice().sort(byDisc), 'grid')}</section>`;
+  }
+  function dealGrid(list, view) {
+    const fav = new Set(store.favs);
+    return `<div class="grid ${view}">${list.slice(0, S.shown).map(p => card(p, fav.has(p.id), store.list)).join('')}</div>
+ ${list.length > S.shown ? `<div style="text-align:center;margin-top:18px"><button class="btn ghost" data-act="more">Show more (${list.length - S.shown} left)</button></div>` : ''}`;
+  }
+  function refinementUI() {
+    const products = [...S.products.values()];
+    const categories = [...new Set(products.flatMap(categoriesOf).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+    const brands = [...new Set(products.map(p => p.brand).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+    const units = new Set(products.map(p => p.unit?.base));
+    const hasUnits = hasUnitPrices(), sort = effectiveSort(hasUnits);
+    const cats = selected(S.cat), prices = selected(store.priceBand), discounts = selected(store.discountBands);
+    for (const c of cats) if (!categories.includes(c)) categories.push(c);
+    if (S.brand && !brands.includes(S.brand)) brands.push(S.brand);
+    if (S.unitBase) units.add(S.unitBase);
+    const menu = (id, label, count, items) => `<details class="facetmenu" id="${id}" name="deal-facets"><summary class="chip ${count ? 'on' : ''}" data-menu="${id}">${label}${count ? ' · ' + count : ''}</summary><div class="options chips" role="group" aria-label="${label}">${items}</div></details>`;
+    const option = (value, label, selected) => `<option value="${esc(value)}"${selected ? ' selected' : ''}>${esc(label)}</option>`;
+    return `<section class="refine" aria-label="Deal filters">
+ <div class="refinerow">
+  <div class="facet" role="group" aria-label="Discount bands"><span class="label">Discount</span><div class="chips">${chip('discount', '', 'Any', !discounts.length && !store.minDisc)}${DISCOUNT_TIERS.map((lo, i) => chip('discount', lo, DISCOUNT_TIERS[i + 1] ? `${lo}–${DISCOUNT_TIERS[i + 1] - 1}%` : `${lo}%+`, discounts.includes(lo))).join('')}${store.minDisc ? `<span class="count">Min ${store.minDisc}%</span>` : ''}</div></div>
+  ${categories.length > 1 ? menu('categories', 'Category', cats.length, chip('category', '', 'All categories', !cats.length) + categories.map(c => chip('category', c, c, cats.includes(c))).join('')) : ''}
+  ${menu('priceoptions', 'Price', prices.length || Number(!!store.maxPrice), chip('priceband', '', 'Any price', !prices.length && !store.maxPrice) + Object.entries(PRICE_BANDS).map(([id, [label]]) => chip('priceband', id, label, prices.includes(id))).join('') + (store.maxPrice ? `<span class="count">Up to ${$inr(store.maxPrice)}</span>` : ''))}
+  ${brands.length ? `<label class="facet"><span class="label">Brand</span><select data-in="brand">${option('', 'All brands', !S.brand)}${brands.map(b => option(b, b, S.brand === b)).join('')}</select></label>` : ''}
+  ${Object.keys(UNIT_LABELS).some(unit => units.has(unit)) ? `<label class="facet"><span class="label">Compare</span><select data-in="unitBase">${option('', 'Any unit', !S.unitBase)}${Object.entries(UNIT_LABELS).filter(([unit]) => units.has(unit)).map(([unit, label]) => option(unit, label, S.unitBase === unit)).join('')}</select></label>` : ''}
+  ${S.tab !== 'best' ? `<label class="facet"><span class="label">Sort</span><select data-in="sort">${Object.entries(SORTS).filter(([id]) => id !== 'unit' || hasUnits).map(([id, [label]]) => option(id, label, sort === id)).join('')}</select></label>
+  <div class="facet" role="group" aria-label="Card layout">${chip('view', 'grid', 'Grid', store.view === 'grid')}${chip('view', 'list', 'List', store.view === 'list')}</div>` : ''}
+  ${menu('signals', 'Deal signals', Number(!!S.preset), Object.entries(PRESETS).map(([id, [label]]) => chip('preset', id, label, S.preset === id)).join(''))}
+  <button class="reset" data-act="resetfilters">Reset filters</button>
+ </div></section>`;
+  }
+  function mainView() {
+    if (OFFSITE) return `<main id="main">${offsiteCard()}</main>`;
+    if (!S.products.size && !S.scanning) return `<main id="main">${checklist()}</main>`;
+    const list = filtered();
+    const tabs = [['best', 'Best deals'], ['all', 'All deals'], ['saved', 'Saved' + (store.favs.length ? ' · ' + store.favs.length : '')]];
+    const head = `<div class="pagehead"><div><span class="eyebrow">Amazon Now</span><h1>${S.searchTerm ? 'Deals for “' + esc(S.searchTerm) + '”' : 'Deal finder'}</h1></div><span class="count">${list.length} of ${S.products.size} deals</span></div>
+ <div class="tabs" role="group" aria-label="Deal view">${tabs.map(([k, l]) => `<button class="${S.tab === k ? 'on' : ''}" aria-pressed="${S.tab === k}" data-act="tab" data-id="${k}">${l}</button>`).join('')}${S.scanning ? `<span class="live">${ic('scan', 14)}${S.scanMode === 'top' ? 'Fetching top discounts…' : `Scanning ${S.done}/${S.total}`}</span>` : ''}</div>`;
+    let body;
+    if (S.tab === 'best') {
+      body = bestView(list) || `<div class="empty"><span class="ei">${ic(S.scanning ? 'scan' : 'tag', 26)}</span><b>${S.scanning ? 'Finding the best deals…' : 'No matching deals'}</b>${S.scanning ? 'Deals appear here as Amazon returns them.' : 'Try another discount or price band, or reset your filters.'}</div>`;
+    } else {
+      const fav = new Set(store.favs);
+      const noSaves = S.tab === 'saved' && !fav.size;
+      body = list.length ? dealGrid(list, store.view)
+        : `<div class="empty"><span class="ei">${ic(noSaves ? 'heart' : 'tag', 26)}</span><b>${noSaves ? 'Nothing saved yet' : 'No matching deals'}</b>${noSaves ? 'Tap the heart on any deal to keep an eye on it.' : 'Try another price band or reset your filters.'}</div>`;
+    }
+    return `<main id="main"><div class="workspace">${head}${refinementUI()}${!S.scanning && S.fetchErrors.size ? scanStatus() : ''}${body}</div></main>`;
+  }
+  function drawer() {
+    const items = Object.entries(store.list).map(([id, q]) => [listProduct(id), q]).filter(x => x[0]);
+    const tot = items.reduce((s, [p, q]) => s + p.price * q, 0), mrp = items.reduce((s, [p, q]) => s + p.mrp * q, 0);
+    return `<div class="drawer ${S.panel ? 'open' : ''}"><header><b>${ic('bag', 20)}Shopping list</b><button class="hb" data-act="clearlist">Clear</button><button class="ib" data-act="closepanel" title="Close">${ic('x')}</button></header>
+ <div class="dl">${items.length ? items.map(([p, q]) => `<div class="li"><img src="${esc(p.img)}" alt=""><div><a class="ti">${esc(p.title)}</a><b>${$inr(p.price * q)}</b><s>${$inr(p.mrp * q)}</s></div><div class="qty"><button data-act="dec" data-id="${esc(p.id)}">−</button>${q}<button data-act="inc" data-id="${esc(p.id)}">+</button></div></div>`).join('') : `<div class="empty"><span class="ei">${ic('bag', 26)}</span><b>Your list is empty</b>Tap “Add to list” on any deal.</div>`}</div>
+ <div class="df"><div class="row"><span class="note">Total</span><span class="tot">${$inr(tot)}</span></div><div class="row"><span class="note">You save</span><b style="color:var(--ok);font-size:16px">${$inr(mrp - tot)}</b></div>
+ <div class="row" style="gap:10px;margin-top:4px"><button class="btn ghost" style="flex:1" data-act="copylist">${ic('copy', 16)}Copy list</button><button class="btn" style="flex:1;height:40px;font-size:14px" data-act="openlinks">${ic('ext', 16)}Open all</button></div></div></div>`;
+  }
+  function render() {
+    const dark = store.theme === 'dark' || (store.theme === 'auto' && matchMedia('(prefers-color-scheme:dark)').matches);
+    const keepScroll = (root.getElementById('main') || {}).scrollTop || 0;
+    const sideScroll = (root.querySelector('aside') || {}).scrollTop || 0;
+    const openMenu = root.querySelector('.facetmenu[open]');
+    const menuScroll = openMenu?.querySelector('.options').scrollTop;
+    const focused = root.activeElement?.dataset;
+    const count = Object.values(store.list).reduce((a, b) => a + b, 0);
+    const pct = S.total ? Math.round(S.done / S.total * 100) : 0;
+    const capture = typeof captureUI === 'function' && !OFFSITE;
+    app.className = 'app' + (dark ? ' dark' : '');
+    app.innerHTML = `<header>
+ <div class="logo"><span class="mk">${ic('arrowdown', 20)}</span><div><b>Amazon Now Deals</b><small>${OFFSITE ? '<span class="flag">Not on store</span>' : 'PriceDrop Hunter'}</small></div></div>
+ <form class="search">${ic('search', 17)}<input data-in="q" aria-label="Search deals" placeholder="Filter results or search Amazon Now" value="${esc(S.q)}">${!OFFSITE && !S.scanning ? `<button type="submit" aria-label="Search Amazon Now by keyword" title="Search Amazon Now by keyword">${ic('ext', 15)}</button>` : ''}</form><span class="sp"></span>
+ <button class="hb" data-act="side" aria-label="Tools and settings" aria-controls="workspace-tools" aria-expanded="${sideOpen}">${ic('sliders', 16)}<span class="lb">Tools</span></button>
+ ${capture || OFFSITE ? '' : S.scanning ? `<button class="sb stop" data-act="stop" aria-label="Stop scan">${ic('stop', 16)}<span class="lb">Stop</span></button>` : `<button class="sb" data-act="top" aria-label="Fetch top discounts">${ic('scan', 16)}<span class="lb">Top discounts</span></button>`}
+ <button class="hb tgb" data-act="tgopen" aria-label="Telegram alerts" title="Telegram alerts">${ic('send', 16)}<span class="lb">Telegram</span><span class="dot ${store.tg.on && tgReady() ? 'on' : ''}"></span></button>
+ <button class="ib" data-act="theme" title="${dark ? 'Light' : 'Dark'} mode">${ic(dark ? 'sun' : 'moon')}</button>
+ <button class="hb" data-act="panel" aria-label="Shopping list" title="Shopping list">${ic('bag')}<span class="lb">List</span>${count ? `<span class="n">${count}</span>` : ''}</button>
+ <button class="ib" data-act="close" title="Close (Esc)">${ic('x')}</button>${S.scanning ? `<div class="prog" style="width:${pct}%"></div>` : ''}</header>
+ <div class="body">${sideOpen ? '<div class="scrim side" data-act="side"></div>' : ''}${sidebar()}${mainView()}</div>${S.panel ? '<div class="scrim" data-act="closepanel"></div>' : ''}${drawer()}${S.pick ? pickerUI() : ''}${S.tgm ? tgModal() : ''}<div class="toast" id="toast"></div>`;
+    const m = root.getElementById('main'); if (m) m.scrollTop = keepScroll;
+    const a = root.querySelector('aside'); if (a) a.scrollTop = sideScroll;
+    const menu = openMenu && root.getElementById(openMenu.id);
+    if (menu) { menu.open = true; menu.querySelector('.options').scrollTop = menuScroll; }
+    if (focused?.in === 'q') { const i = root.querySelector('[data-in=q]'); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }
+    else if (focused) {
+      const controls = root.querySelectorAll('.refine [data-act],.refine [data-in],.refine [data-menu],.tabs [data-act],aside [data-in]');
+      const next = [...controls].find(({ dataset }) => focused.in ? dataset.in === focused.in : focused.menu ? dataset.menu === focused.menu : focused.act && dataset.act === focused.act && dataset.id === focused.id);
+      if (next) next.focus({ preventScroll: true });
+    }
+  }
+  let rq = 0;
+  const scheduleRender = () => { if (rq) return; rq = setTimeout(() => { rq = 0; render(); }, 250); };
+  let tt;
+  function toast(msg) {
+    const t = root.getElementById('toast'); if (!t) return;
+    t.textContent = msg; t.classList.add('on'); clearTimeout(tt); tt = setTimeout(() => t.classList.remove('on'), 3600);
+  }
+  async function copy(text, msg) {
+    try { await navigator.clipboard.writeText(text); toast(msg || 'Copied'); }
+    catch (e) { const ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); toast(msg || 'Copied'); }
+  }
+  function listProduct(id) {
+    return S.products.get(id) || store._cache?.[id];
+  }
+  function listText() {
+    const lines = Object.entries(store.list).map(([id, q]) => { const p = listProduct(id); return p ? `- ${p.title} x${q}: ${$inr(p.price * q)}${p.url ? '\n  ' + p.url : ''}` : null; }).filter(Boolean);
+    return lines.join('\n');
+  }
+  // Add products from any source (scan, passive capture) with price-history flags.
+  function ingest(items) {
+    let fresh = 0;
+    for (const p of items) {
+      if (!allowed(p)) continue;
+      const existing = S.products.get(p.id);
+      if (existing) {
+        const categories = categoryPathsOf(existing);
+        if (!categories.includes(p.cat)) existing.categories = [...categories, p.cat];
         continue;
       }
-
-      var titleEl = card.querySelector('h2 span, h2 a span');
-      if (!titleEl) continue;
-      var title = titleEl.textContent.trim();
-      if (!title) continue;
-
-      var offerEl = card.querySelector('[data-csa-c-price-to-pay]');
-      var bp = null;
-      var lp = null;
-
-      if (offerEl) {
-        var bpAttr = offerEl.getAttribute('data-csa-c-price-to-pay');
-        var lpAttr = offerEl.getAttribute('data-csa-c-strike-through-price');
-        bp = parsePrice(bpAttr);
-        lp = parsePrice(lpAttr);
+      const prev = store.prices[p.id];
+      p.isNew = prev == null; p.was = prev != null && prev > p.price ? prev : 0;
+      p.unit = unitOf(p.title);
+      const hs = store.hist[p.id];
+      if (hs && hs.length) {
+        const ps = hs.map(x => x[1]), lo = Math.min(...ps), hi = Math.max(...ps);
+        p.low = Math.min(lo, p.price); p.lowEver = p.price < lo || (p.price === lo && hi > lo);
       }
-
-      if (bp === null || isNaN(bp)) {
-        var priceTextEl = card.querySelector('.a-price:not([data-a-strike]) .a-offscreen');
-        if (priceTextEl) bp = parsePrice(priceTextEl.textContent);
-      }
-      if (lp === null || isNaN(lp)) {
-        var mrpTextEl = card.querySelector('.a-price[data-a-strike] .a-offscreen');
-        if (mrpTextEl) lp = parsePrice(mrpTextEl.textContent);
-      }
-
-      if (bp === null || isNaN(bp)) continue;
-      if (lp === null || isNaN(lp)) lp = bp;
-
-      var disc = lp > bp ? Math.round(((lp - bp) / lp) * 100) : 0;
-      if (!disc) {
-        var discTextMatch = card.textContent.match(/\((\d+)%\s*off\)/i);
-        if (discTextMatch) disc = parseInt(discTextMatch[1], 10);
-      }
-
-      var imgEl = card.querySelector('img.s-image');
-      var img = imgEl ? (imgEl.getAttribute('src') || '') : '';
-
-      var hintEl = card.querySelector('[data-wdg]');
-      var wdgAttr = hintEl ? (hintEl.getAttribute('data-wdg') || '') : '';
-      var cat = inferCategory(title, wdgAttr);
-
-      parsed.push({
-        t: title,
-        a: asin,
-        bp: bp,
-        lp: lp,
-        d: disc,
-        img: img,
-        pz: '',
-        b: extractBrand(title, null),
-        c: [cat]
-      });
+      S.products.set(p.id, p); fresh++;
     }
-
-    return {
-      items: parsed,
-      totalCards: cards.length
-    };
+    return fresh;
   }
 
-  // Open Results Tab with Full Grid & Filtering
-  function openResultsTab(pageTitle, items, targetTab, fetchError) {
-    items.sort(function (a, b) {
-      return b.d - a.d;
-    });
-
-    var itemsJson = JSON.stringify(items).replace(/<\/script>/gi, '<\\/script>');
-
-    var safeTitle = esc(pageTitle);
-    var errorBox = fetchError
-      ? '<div style="background:#fef2f2;border:1px solid #fecaca;color:#991b1b;padding:12px 14px;border-radius:8px;margin-bottom:12px;font-size:13px;line-height:1.5"><b>Amazon did not return search results.</b><br>' + esc(fetchError) + '<br><span style="color:#7f1d1d">If amazon.in itself is blank / 503 in a normal tab, wait and retry - this is Amazon throttling, not an empty deal list.</span></div>'
-      : '';
-    var html =
-      '<!DOCTYPE html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>' +
-      safeTitle +
-      ' — ' +
-      items.length +
-      ' Deals</title><style>' +
-      '*{box-sizing:border-box;margin:0;padding:0}' +
-      'body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#f4f6f8;color:#1a1a1a;padding:12px}' +
-      '.header{background:#fff;padding:14px 16px;border-radius:8px;margin-bottom:12px;box-shadow:0 1px 3px rgba(0,0,0,.08);display:flex;flex-direction:column;gap:10px}' +
-      '.header-top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px}' +
-      '.header-title{font-size:16px;font-weight:700;color:#0f1111}' +
-      '.header-badge{background:#e8f0fe;color:#1a73e8;font-weight:600;font-size:12px;padding:4px 10px;border-radius:14px;white-space:nowrap}' +
-      '.controls{display:flex;flex-wrap:wrap;align-items:center;gap:10px}' +
-      '.search-wrap{flex:2;min-width:180px}' +
-      '.search-wrap input{width:100%;padding:8px 12px;border:1px solid #d0d7de;border-radius:6px;font-size:13px;outline:none;background:#f9f9f9;font-family:inherit;transition:border-color .15s,background .15s}' +
-      '.search-wrap input:focus{border-color:#1a73e8;background:#fff}' +
-      '.filter-wrap,.sort-wrap{display:flex;align-items:center;gap:6px;flex:1;min-width:140px}' +
-      '.filter-label,.sort-label{font-size:12px;font-weight:600;color:#555;white-space:nowrap}' +
-      '.filter-wrap select,.sort-wrap select{width:100%;padding:8px 10px;border:1px solid #d0d7de;border-radius:6px;font-size:13px;background:#fff;color:#111;outline:none;cursor:pointer;font-family:inherit}' +
-      '.filter-wrap select:focus,.sort-wrap select:focus{border-color:#1a73e8}' +
-      '.grid{display:grid;grid-template-columns:repeat(5,1fr);gap:10px}' +
-      '@media(max-width:1024px){.grid{grid-template-columns:repeat(4,1fr);gap:8px}}' +
-      '@media(max-width:768px){' +
-      'body{padding:8px}' +
-      '.header{padding:10px 12px;margin-bottom:8px;gap:8px}' +
-      '.header-title{font-size:14px}' +
-      '.controls{flex-direction:column;align-items:stretch;gap:6px}' +
-      '.search-wrap{min-width:100%}' +
-      '.search-wrap input{padding:8px 10px;font-size:12px}' +
-      '.filter-wrap,.sort-wrap{min-width:100%;justify-content:space-between}' +
-      '.filter-wrap select,.sort-wrap select{flex:1;padding:7px 10px;font-size:12px}' +
-      '.grid{grid-template-columns:repeat(3,1fr);gap:6px}' +
-      '}' +
-      '.card{display:flex;flex-direction:column;background:#fff;border-radius:8px;border:1px solid #e2e8f0;overflow:hidden;text-decoration:none;color:inherit;position:relative;transition:transform .15s,box-shadow .15s;cursor:pointer}' +
-      '.card:hover{transform:translateY(-2px);box-shadow:0 4px 14px rgba(0,0,0,.12);border-color:#cbd5e1}' +
-      '.img-wrap{width:100%;height:140px;background:#fafafa;position:relative;display:flex;align-items:center;justify-content:center;padding:8px;overflow:hidden}' +
-      '@media(max-width:768px){.img-wrap{height:105px;padding:4px}}' +
-      '.img-wrap img{max-width:100%;max-height:100%;object-fit:contain}' +
-      '.discount-badge{position:absolute;top:6px;left:6px;background:#058552;color:#fff;border-radius:4px;box-shadow:0 2px 5px rgba(5,133,82,.35);z-index:2;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:3px 6px;text-align:center;line-height:1}' +
-      '.disc-pct{font-size:12px;font-weight:800;letter-spacing:-0.2px}' +
-      '.disc-off{font-size:9px;font-weight:700;margin-top:1px;letter-spacing:0.2px;opacity:.95}' +
-      '@media(max-width:768px){' +
-      '.discount-badge{top:4px;left:4px;padding:2px 5px}' +
-      '.disc-pct{font-size:10px}' +
-      '.disc-off{font-size:8px}' +
-      '}' +
-      '.card-body{padding:8px 10px 10px;display:flex;flex-direction:column;flex:1;justify-content:space-between;gap:6px}' +
-      '@media(max-width:768px){.card-body{padding:6px 6px 8px;gap:4px}}' +
-      '.brand-name{font-size:10px;font-weight:700;color:#565959;text-transform:uppercase;letter-spacing:0.3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}' +
-      '@media(max-width:768px){.brand-name{font-size:9px}}' +
-      '.title{font-size:12px;font-weight:600;line-height:1.35;color:#0f1111;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word;min-height:32px}' +
-      '@media(max-width:768px){.title{font-size:11px;line-height:1.25;min-height:28px}}' +
-      '.pack-size{font-size:11px;color:#565959;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}' +
-      '@media(max-width:768px){.pack-size{font-size:10px}}' +
-      '.price-wrap{margin-top:auto;display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 6px}' +
-      '.price{font-size:15px;font-weight:700;color:#0f1111}' +
-      '@media(max-width:768px){.price{font-size:13px}}' +
-      '.mrp{font-size:11px;color:#565959;text-decoration:line-through}' +
-      '@media(max-width:768px){.mrp{font-size:10px}}' +
-      '.no-results{text-align:center;padding:40px 20px;color:#666;font-size:14px;background:#fff;border-radius:8px;border:1px solid #e2e8f0}' +
-      '</style></head><body>' +
-      '<div class=header>' +
-      '<div class=header-top>' +
-      '<div class=header-title>' +
-      safeTitle +
-      '</div>' +
-      '<div class=header-badge id=countBadge>' +
-      items.length +
-      ' items</div>' +
-      '</div>' +
-      '<div class=controls>' +
-      '<div class=search-wrap><input type=search id=searchInput placeholder="Search deals..." autocomplete=off></div>' +
-      '<div class=filter-wrap id=brandSelectWrap style="display:none"><span class=filter-label>Brand:</span><select id=brandSelect><option value="">All Brands</option></select></div>' +
-      '<div class=filter-wrap id=priceSelectWrap><span class=filter-label>Price:</span><select id=priceSelect><option value="">All Prices</option><option value="0-50">Under ₹50</option><option value="50-100">₹50 – ₹100</option><option value="100-200">₹100 – ₹200</option><option value="200-500">₹200 – ₹500</option><option value="500+">Above ₹500</option></select></div>' +
-      '<div class=sort-wrap><span class=sort-label>Sort:</span><select id=sortSelect><option value=discount-desc selected>Discount: High to Low</option><option value=price-asc>Price: Low to High</option><option value=price-desc>Price: High to Low</option><option value=title-asc>Title: A to Z</option></select></div>' +
-      '</div>' +
-      '</div>' +
-      errorBox +
-      '<div id=grid class=grid></div>' +
-      '<div id=noResults class=no-results style="display:none">' + (fetchError ? esc(fetchError) : 'No matching items found') + '</div>' +
-      '<script>' +
-      'var rawItems = ' +
-      itemsJson +
-      ';' +
-      'function esc(s){return (s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}' +
-      'var brandCounts = {};' +
-      'rawItems.forEach(function(it){' +
-      'if(it.b){brandCounts[it.b]=(brandCounts[it.b]||0)+1;}' +
-      '});' +
-      'var brands = Object.keys(brandCounts).sort(function(a,b){return a.localeCompare(b,undefined,{sensitivity:"base"});});' +
-      'var brandWrap = document.getElementById("brandSelectWrap");' +
-      'var brandSel = document.getElementById("brandSelect");' +
-      'if(brands.length > 0){' +
-      'brandWrap.style.display = "flex";' +
-      'brands.forEach(function(b){' +
-      'var opt = document.createElement("option");' +
-      'opt.value = b;' +
-      'opt.textContent = b + " (" + brandCounts[b] + ")";' +
-      'brandSel.appendChild(opt);' +
-      '});' +
-      '}' +
-      'function render(list){' +
-      'var g=document.getElementById("grid");' +
-      'var nr=document.getElementById("noResults");' +
-      'if(!list.length){g.innerHTML="";nr.style.display="block";return;}' +
-      'nr.style.display="none";' +
-      'g.innerHTML=list.map(function(e){' +
-      'var st=esc(e.t);' +
-      'return "<a class=card href=\\"https://www.amazon.in/dp/"+esc(e.a)+"\\" target=_blank rel=noopener>"' +
-      '+ "<div class=img-wrap>" + (e.d?"<div class=discount-badge><span class=disc-pct>"+e.d+"%</span><span class=disc-off>Off</span></div>":"")' +
-      '+ "<img src=\\""+esc(e.img)+"\\" loading=lazy onerror=\\"this.remove()\\"></div>"' +
-      '+ "<div class=card-body>"' +
-      '+ (e.b?"<div class=brand-name>"+esc(e.b)+"</div>":"")' +
-      '+ "<div class=title title=\\""+st+"\\">"+st+"</div>"' +
-      '+ (e.pz?"<div class=pack-size>"+esc(e.pz)+"</div>":"")' +
-      '+ "<div class=price-wrap>"+(e.bp!==null?"<span class=price>₹"+e.bp+"</span>":"")+(e.lp&&e.lp!==e.bp?"<span class=mrp>₹"+e.lp+"</span>":"")+"</div></div></a>";' +
-      '}).join("");' +
-      '}' +
-      'function update(){' +
-      'var q=(document.getElementById("searchInput").value||"").trim().toLowerCase();' +
-      'var sm=document.getElementById("sortSelect").value;' +
-      'var selBrand=brandSel.value;' +
-      'var selPrice=document.getElementById("priceSelect").value;' +
-      'var list=rawItems.filter(function(it){' +
-      'if(q && (!it.t || it.t.toLowerCase().indexOf(q)===-1) && (!it.b || it.b.toLowerCase().indexOf(q)===-1)) return false;' +
-      'if(selBrand && it.b!==selBrand) return false;' +
-      'if(selPrice){' +
-      'if(it.bp===null||it.bp===undefined) return false;' +
-      'if(selPrice==="0-50") return it.bp<=50;' +
-      'if(selPrice==="50-100") return it.bp>50 && it.bp<=100;' +
-      'if(selPrice==="100-200") return it.bp>100 && it.bp<=200;' +
-      'if(selPrice==="200-500") return it.bp>200 && it.bp<=500;' +
-      'if(selPrice==="500+") return it.bp>500;' +
-      '}' +
-      'return true;' +
-      '});' +
-      'if(sm==="discount-desc"){list.sort(function(a,b){return b.d-a.d});}' +
-      'else if(sm==="price-asc"){list.sort(function(a,b){return ((a.bp===null||a.bp===undefined)?1e9:a.bp)-((b.bp===null||b.bp===undefined)?1e9:b.bp);});}' +
-      'else if(sm==="price-desc"){list.sort(function(a,b){return ((b.bp===null||b.bp===undefined)?-1:b.bp)-((a.bp===null||a.bp===undefined)?-1:a.bp);});}' +
-      'else if(sm==="title-asc"){list.sort(function(a,b){return (a.t||"").localeCompare(b.t||"");});}' +
-      'render(list);' +
-      'var cb=document.getElementById("countBadge");' +
-      'var isFiltered=q||selBrand||selPrice;' +
-      'cb.textContent=isFiltered ? (list.length+" of "+rawItems.length+" items") : (list.length+" items");' +
-      '}' +
-      'document.getElementById("searchInput").addEventListener("input",update);' +
-      'document.getElementById("sortSelect").addEventListener("change",update);' +
-      'document.getElementById("priceSelect").addEventListener("change",update);' +
-      'brandSel.addEventListener("change",update);' +
-      'update();' +
-      '<\/script></body></html>';
-
-    var tab = (targetTab && !targetTab.closed) ? targetTab : window.open('', '_blank');
-    if (tab) {
-      tab.document.open();
-      tab.document.write(html);
-      tab.document.close();
-    } else {
-      alert('Popup blocked! Please allow popups for Amazon to view deals.');
+  // ───────────────────────── Telegram alerts ─────────────────────────
+  let tgToken = '';
+  store.tg = Object.assign({ on: false, chat: '', minDisc: 60, drops: true, watch: true }, store.tg || {});
+  if (Object.hasOwn(store.tg, 'token')) { delete store.tg.token; save(); }
+  store.sent = store.sent || {};
+  const tgReady = () => !!(tgToken && store.tg.chat);
+  async function tgSend(text) {
+    const url = 'https://api.telegram.org/bot' + tgToken + '/sendMessage';
+    // Form encoding keeps this a simple request: a JSON body triggers a CORS preflight that Telegram does not answer.
+    const data = new URLSearchParams({ chat_id: store.tg.chat, text, parse_mode: 'HTML', disable_web_page_preview: 'true' }).toString();
+    // Userscript: GM_xmlhttpRequest is not limited by the shop's Content-Security-Policy.
+    if (typeof GM_xmlhttpRequest === 'function') {
+      return new Promise((res, rej) => GM_xmlhttpRequest({
+        method: 'POST', url, headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, data,
+        onload: r => { let j = {}; try { j = JSON.parse(r.responseText); } catch (e) { /* ignore */ } if (r.status === 200) res(); else rej(new Error(j.description || 'HTTP ' + r.status)); },
+        onerror: () => rej(new Error('network error'))
+      }));
     }
+    let r;
+    try { r = await W.fetch(url, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: data }); }
+    catch (e) { throw new Error('this site blocks direct requests to Telegram. Use the userscript version for alerts.'); }
+    if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.description || 'HTTP ' + r.status); }
   }
-
-  // Create UI Root Container
-  var root = document.createElement('div');
-  root.id = '__aznowFab';
-  root.style.cssText =
-    'position:fixed;bottom:16px;right:16px;z-index:9999999;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;';
-
-  // Popup Menu Panel
-  var panel = document.createElement('div');
-  panel.style.cssText =
-    'display:flex;flex-direction:column;margin-bottom:10px;background:#ffffff;padding:14px;border-radius:12px;border:1px solid #d0d7de;box-shadow:0 12px 32px rgba(0,0,0,0.18),0 2px 6px rgba(0,0,0,0.08);width:360px;max-width:calc(100vw - 28px);height:86vh;max-height:720px;min-height:500px;box-sizing:border-box;';
-
-  // Header inside Popup
-  var hdr = document.createElement('div');
-  hdr.style.cssText =
-    'display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #e2e8f0;padding-bottom:10px;margin-bottom:10px;';
-  hdr.innerHTML =
-    '<div style="display:flex;align-items:center;gap:6px;"><span style="font-size:16px;">⚡</span><span style="font-weight:700;font-size:14px;color:#0f1111;">Amazon Now Deals</span></div><div id="__aznowClose" style="cursor:pointer;font-size:18px;color:#64748b;width:24px;height:24px;border-radius:50%;display:flex;align-items:center;justify-content:center;line-height:1;transition:background .15s;">✕</div>';
-  panel.appendChild(hdr);
-
-  // Section 0: Discount Filter Pills (10%, 25%, 35%, 50%, 60%, 70%)
-  var discSec = document.createElement('div');
-  discSec.style.cssText = 'display:flex;flex-direction:column;gap:5px;margin-bottom:10px;';
-  discSec.innerHTML =
-    '<div style="font-size:10px;font-weight:700;color:#64748b;text-transform:uppercase;letter-spacing:0.5px;">Min Discount Filter</div>';
-  var pillRow = document.createElement('div');
-  pillRow.style.cssText = 'display:grid;grid-template-columns:repeat(3,1fr);gap:6px;';
-  var pillButtons = [];
-
-  discountPillsData.forEach(function (pObj) {
-    var b = document.createElement('button');
-    b.textContent = pObj.label;
-    b.__pct = pObj.pct;
-    b.__node = pObj.node;
-    b.style.cssText =
-      'padding:6px 2px;border-radius:6px;font-size:11.5px;font-weight:700;cursor:pointer;border:1px solid #cbd5e1;transition:all .12s;touch-action:manipulation;';
-    b.onclick = function () {
-      selectedMinDiscount = pObj.pct;
-      selectedDiscountNode = pObj.node;
-      if (selectedMinDiscount === 70) {
-        selectedPriceFacets = ['0-5000', '5000-10000'];
-      } else {
-        selectedPriceFacets = ['0-5000'];
-      }
-      updateDiscountPillsUI();
-      updatePricePillsUI();
-      updateCategoryUI();
-    };
-    pillButtons.push(b);
-    pillRow.appendChild(b);
-  });
-  discSec.appendChild(pillRow);
-  panel.appendChild(discSec);
-
-  // Section 0.2: Price Range Filter Pills
-  var priceSec = document.createElement('div');
-  priceSec.style.cssText = 'display:flex;flex-direction:column;gap:5px;margin-bottom:10px;';
-  priceSec.innerHTML =
-    '<div style="display:flex;justify-content:space-between;align-items:center;">' +
-      '<span style="font-size:10px;font-weight:700;color:#64748b;text-transform:uppercase;letter-spacing:0.5px;">Price Range Filter</span>' +
-      '<span id="__aznowPriceHint" style="font-size:10px;font-weight:600;color:#2563eb;">Choose up to 2</span>' +
-    '</div>';
-  var priceRow = document.createElement('div');
-  priceRow.style.cssText = 'display:flex;flex-wrap:wrap;gap:5px;';
-  var pricePillButtons = [];
-
-  var priceRangeData = [
-    { label: 'Under ₹50', facet: '0-5000' },
-    { label: '₹50–₹100', facet: '5000-10000' },
-    { label: '₹100–₹200', facet: '10000-20000' },
-    { label: '₹200–₹500', facet: '20000-50000' },
-    { label: 'Above ₹500', facet: '50000-' }
-  ];
-  var selectedPriceFacets = ['0-5000', '5000-10000'];
-
-  function handlePricePillClick(facet) {
-    if (selectedMinDiscount === 70) {
-      var idx = selectedPriceFacets.indexOf(facet);
-      if (idx !== -1) {
-        if (selectedPriceFacets.length > 1) {
-          selectedPriceFacets.splice(idx, 1);
-        }
-      } else {
-        if (selectedPriceFacets.length < 2) {
-          selectedPriceFacets.push(facet);
-        } else {
-          selectedPriceFacets.shift();
-          selectedPriceFacets.push(facet);
-        }
-      }
-    } else {
-      selectedPriceFacets = [facet];
-    }
-    updatePricePillsUI();
-  }
-
-  priceRangeData.forEach(function (pObj) {
-    var b = document.createElement('button');
-    b.textContent = pObj.label;
-    b.__facet = pObj.facet;
-    b.style.cssText =
-      'flex:1 1 calc(33.333% - 5px);min-width:85px;padding:6px 2px;border-radius:6px;font-size:11px;font-weight:700;cursor:pointer;border:1px solid #cbd5e1;transition:all .12s;touch-action:manipulation;text-align:center;box-sizing:border-box;';
-    b.onclick = function () {
-      handlePricePillClick(pObj.facet);
-    };
-    pricePillButtons.push(b);
-    priceRow.appendChild(b);
-  });
-  priceSec.appendChild(priceRow);
-  panel.appendChild(priceSec);
-
-  // Section 0.5: Global Deals Fetch Button
-  var globalBtn = document.createElement('button');
-  globalBtn.style.cssText =
-    'width:100%;padding:10px 12px;margin-bottom:10px;background:#058552;border:1px solid #046c42;border-radius:8px;font-size:12.5px;font-weight:700;color:#ffffff;cursor:pointer;text-align:center;box-shadow:0 2px 6px rgba(5,133,82,0.25);transition:all .15s;touch-action:manipulation;';
-  panel.appendChild(globalBtn);
-
-  var quickKwHdr = null;
-  function updatePricePillsUI() {
-    var hintEl = document.getElementById('__aznowPriceHint');
-    if (hintEl) {
-      hintEl.textContent = selectedMinDiscount === 70 ? 'Choose up to 2' : 'Choose 1';
-    }
-    pricePillButtons.forEach(function (b) {
-      var active = selectedPriceFacets.indexOf(b.__facet) !== -1;
-      b.style.background = active ? '#058552' : '#f8fafc';
-      b.style.color = active ? '#ffffff' : '#334155';
-      b.style.borderColor = active ? '#046c42' : '#cbd5e1';
+  const tgLine = p => `<b>${p.disc}% off</b> · ${esc(p.title.slice(0, 90))}\n${$inr(p.price)} <s>${$inr(p.mrp)}</s>${p.was ? ' · was ' + $inr(p.was) : ''}${p.url ? `\n<a href="${esc(p.url)}">Open on ${esc(PLATFORM)}</a>` : ''}`;
+  async function notify() {
+    if (OFFSITE || !store.tg.on || !tgReady()) return;
+    const fav = new Set(store.favs), out = [];
+    S.products.forEach(p => {
+      if (!p.inStock) return;
+      const hit = p.disc >= store.tg.minDisc || (store.tg.drops && p.was) || (store.tg.watch && fav.has(p.id) && (p.was || store.favAt[p.id] > p.price));
+      const last = store.sent[p.id];
+      if (hit && (last == null || p.price < last)) out.push(p);
     });
-
-    var labels = selectedPriceFacets.map(function (f) {
-      for (var k = 0; k < priceRangeData.length; k++) {
-        if (priceRangeData[k].facet === f) return priceRangeData[k].label;
-      }
-      return f;
-    }).join(', ');
-
-    globalBtn.textContent = '🔥 Fetch Deals (' + selectedMinDiscount + '%+ Off | ' + labels + ')';
-  }
-
-  function updateDiscountPillsUI() {
-    pillButtons.forEach(function (b) {
-      var active = b.__pct === selectedMinDiscount;
-      b.style.background = active ? '#058552' : '#f8fafc';
-      b.style.color = active ? '#ffffff' : '#334155';
-      b.style.borderColor = active ? '#046c42' : '#cbd5e1';
-    });
-    if (quickKwHdr) {
-      quickKwHdr.textContent = '⚡ Quick Keywords (' + selectedMinDiscount + '%+ Off)';
-    }
-    updatePricePillsUI();
-  }
-  updateDiscountPillsUI();
-
-  // Tab Navigation (Segmented Switcher)
-  var tabNav = document.createElement('div');
-  tabNav.style.cssText =
-    'display:grid;grid-template-columns:1fr 1fr;gap:4px;margin-bottom:10px;background:#f1f5f9;padding:3px;border-radius:8px;';
-  var tabBtnKw = document.createElement('button');
-  tabBtnKw.textContent = '🔍 By Keyword';
-  tabBtnKw.style.cssText =
-    'padding:7px 10px;border-radius:6px;font-size:12px;font-weight:700;cursor:pointer;border:none;background:#2563eb;color:#ffffff;transition:all .15s;touch-action:manipulation;';
-  var tabBtnCat = document.createElement('button');
-  tabBtnCat.textContent = '📂 By Category';
-  tabBtnCat.style.cssText =
-    'padding:7px 10px;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;border:none;background:transparent;color:#64748b;transition:all .15s;touch-action:manipulation;';
-  tabNav.appendChild(tabBtnKw);
-  tabNav.appendChild(tabBtnCat);
-  panel.appendChild(tabNav);
-
-  // Tab 1 Container: By Keyword
-  var tabContentKw = document.createElement('div');
-  tabContentKw.style.cssText =
-    'display:flex;flex-direction:column;gap:10px;flex:1;min-height:0;overflow-y:auto;padding-right:2px;';
-
-  // Keyword Search Input Row
-  var searchSec = document.createElement('div');
-  searchSec.style.cssText = 'display:flex;flex-direction:column;gap:5px;';
-  searchSec.innerHTML =
-    '<div style="font-size:10px;font-weight:700;color:#64748b;text-transform:uppercase;letter-spacing:0.5px;">Search Any Product</div>' +
-    '<div style="display:flex;gap:6px;">' +
-      '<input type="text" id="__aznowKwInput" placeholder="e.g. atta, rice, sweets..." value="' +
-      initialKeyword.replace(/"/g, '&quot;') +
-      '" style="flex:1;min-width:0;padding:8px 10px;border:1px solid #cbd5e1;border-radius:6px;font-size:12px;outline:none;box-sizing:border-box;font-family:inherit;background:#f8fafc;transition:border-color .15s,background .15s;">' +
-      '<button id="__aznowKwBtn" style="padding:8px 14px;background:#ffd814;border:1px solid #fcd200;border-radius:6px;font-size:12px;font-weight:700;color:#0f1111;cursor:not-allowed;text-align:center;box-sizing:border-box;touch-action:manipulation;opacity:0.5;white-space:nowrap;">Search</button>' +
-    '</div>';
-  tabContentKw.appendChild(searchSec);
-
-  // Quick Keywords Grid
-  var quickSec = document.createElement('div');
-  quickSec.style.cssText = 'display:flex;flex-direction:column;gap:6px;margin-top:4px;';
-  quickKwHdr = document.createElement('div');
-  quickKwHdr.style.cssText =
-    'font-size:10px;font-weight:700;color:#64748b;text-transform:uppercase;letter-spacing:0.5px;';
-  quickKwHdr.textContent = '⚡ Quick Keywords (' + selectedMinDiscount + '%+ Off)';
-  quickSec.appendChild(quickKwHdr);
-
-  var quickGrid = document.createElement('div');
-  quickGrid.style.cssText = 'display:grid;grid-template-columns:repeat(2,1fr);gap:6px;';
-  var quickKeywords = [
-    'Atta', 'Rice', 'Dal', 'Sweets',
-    'Cooking Oil', 'Ghee', 'Biscuits', 'Chocolates',
-    'Dry Fruits', 'Milk', 'Tea & Coffee', 'Snacks',
-    'Detergent', 'Shampoo', 'Soap', 'Diapers'
-  ];
-  var quickKwButtons = [];
-
-  quickKeywords.forEach(function (kw) {
-    var btn = document.createElement('button');
-    btn.textContent = kw;
-    btn.style.cssText =
-      'padding:8px 10px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;font-size:11.5px;font-weight:600;color:#1e293b;cursor:pointer;text-align:center;transition:all .12s;touch-action:manipulation;';
-    btn.onmouseover = function () {
-      if (!btn.disabled) {
-        btn.style.background = '#eff6ff';
-        btn.style.borderColor = '#93c5fd';
-        btn.style.color = '#1d4ed8';
-      }
-    };
-    btn.onmouseout = function () {
-      if (!btn.disabled) {
-        btn.style.background = '#f8fafc';
-        btn.style.borderColor = '#e2e8f0';
-        btn.style.color = '#1e293b';
-      }
-    };
-    btn.onclick = function () {
-      handleKeywordSearch(kw);
-    };
-    quickKwButtons.push(btn);
-    quickGrid.appendChild(btn);
-  });
-  quickSec.appendChild(quickGrid);
-  tabContentKw.appendChild(quickSec);
-  panel.appendChild(tabContentKw);
-
-  // Tab 2 Container: By Category
-  var tabContentCat = document.createElement('div');
-  tabContentCat.style.cssText =
-    'display:none;flex-direction:column;flex:1;min-height:0;overflow:hidden;';
-
-  // Section Divider inside Category tab
-  var divider = document.createElement('div');
-  divider.style.cssText =
-    'display:flex;align-items:center;justify-content:space-between;padding:0 0 8px;';
-  divider.innerHTML =
-    '<span style="font-size:10.5px;font-weight:700;color:#64748b;text-transform:uppercase;letter-spacing:0.5px;">Browse Categories</span>' +
-    '<span style="font-size:10.5px;font-weight:600;color:#64748b;">Max 3 subcategories</span>';
-  tabContentCat.appendChild(divider);
-
-  // Scrollable Category List
-  var list = document.createElement('div');
-  list.style.cssText =
-    'overflow-y:auto;flex:1;min-height:0;padding-right:4px;display:flex;flex-direction:column;gap:6px;margin:0 0 10px;-webkit-overflow-scrolling:touch;';
-  tabContentCat.appendChild(list);
-
-  // Footer Action Area inside Category tab
-  var footerSec = document.createElement('div');
-  footerSec.style.cssText =
-    'display:flex;flex-direction:column;gap:8px;padding-top:10px;border-top:1px solid #e2e8f0;background:#fff;';
-
-  var statusRow = document.createElement('div');
-  statusRow.style.cssText =
-    'display:flex;align-items:center;justify-content:space-between;font-size:11.5px;color:#64748b;';
-  statusRow.innerHTML =
-    '<span>Selected: <strong id="__aznowSelCount" style="color:#0f1111;">0 / 3</strong></span>' +
-    '<span id="__aznowClearBtn" style="color:#ef4444;cursor:pointer;font-weight:600;display:none;">Clear All</span>';
-  footerSec.appendChild(statusRow);
-
-  var fetchCatBtn = document.createElement('button');
-  fetchCatBtn.style.cssText =
-    'display:block;width:100%;padding:10px;background:#f1f5f9;border:1px solid #e2e8f0;border-radius:8px;font-size:12.5px;font-weight:700;color:#94a3b8;cursor:not-allowed;text-align:center;box-sizing:border-box;touch-action:manipulation;transition:all .15s ease;';
-  fetchCatBtn.textContent = 'Select up to 3 subcategories';
-  fetchCatBtn.disabled = true;
-  footerSec.appendChild(fetchCatBtn);
-  tabContentCat.appendChild(footerSec);
-  panel.appendChild(tabContentCat);
-
-  function switchTab(mode) {
-    if (mode === 'kw') {
-      tabBtnKw.style.background = '#2563eb';
-      tabBtnKw.style.color = '#ffffff';
-      tabBtnKw.style.fontWeight = '700';
-      tabBtnCat.style.background = 'transparent';
-      tabBtnCat.style.color = '#64748b';
-      tabBtnCat.style.fontWeight = '600';
-      tabContentKw.style.display = 'flex';
-      tabContentCat.style.display = 'none';
-    } else {
-      tabBtnCat.style.background = '#2563eb';
-      tabBtnCat.style.color = '#ffffff';
-      tabBtnCat.style.fontWeight = '700';
-      tabBtnKw.style.background = 'transparent';
-      tabBtnKw.style.color = '#64748b';
-      tabBtnKw.style.fontWeight = '600';
-      tabContentKw.style.display = 'none';
-      tabContentCat.style.display = 'flex';
-    }
-  }
-
-  tabBtnKw.onclick = function () { switchTab('kw'); };
-  tabBtnCat.onclick = function () { switchTab('cat'); };
-
-  // Main Floating Button (FAB)
-  var fab = document.createElement('button');
-  fab.innerHTML = '<span style="margin-right:4px;">⚡</span>Deals';
-  fab.style.cssText =
-    'background:#ffd814;border:1px solid #fcd200;border-radius:24px;padding:12px 20px;font-size:14px;font-weight:700;color:#0f1111;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,0.18);float:right;touch-action:manipulation;';
-  fab.onclick = function () {
-    panel.style.display = panel.style.display === 'none' || !panel.style.display ? 'flex' : 'none';
-  };
-
-  hdr.querySelector('#__aznowClose').onclick = function () {
-    panel.style.display = 'none';
-  };
-
-  var kwInput = searchSec.querySelector('#__aznowKwInput');
-  var kwBtn = searchSec.querySelector('#__aznowKwBtn');
-  var clearBtn = statusRow.querySelector('#__aznowClearBtn');
-  var selCount = statusRow.querySelector('#__aznowSelCount');
-
-  var selectedCategories = [];
-  var categoryCards = [];
-  var subcategoryButtons = [];
-
-  kwInput.onfocus = function () {
-    kwInput.style.background = '#fff';
-    kwInput.style.borderColor = '#1a73e8';
-  };
-  kwInput.onblur = function () {
-    kwInput.style.background = '#f8fafc';
-    kwInput.style.borderColor = '#cbd5e1';
-  };
-
-  // Dynamic state updater for Keyword Search Button
-  function updateSearchUI() {
-    var val = (kwInput.value || '').trim();
-    if (val.length > 0) {
-      kwBtn.disabled = false;
-      kwBtn.style.opacity = '1';
-      kwBtn.style.cursor = 'pointer';
-      var preview = val.length > 10 ? val.slice(0, 10) + '...' : val;
-      kwBtn.textContent = 'Search "' + preview + '" (' + selectedMinDiscount + '%+)';
-    } else {
-      kwBtn.disabled = true;
-      kwBtn.style.opacity = '0.5';
-      kwBtn.style.cursor = 'not-allowed';
-      kwBtn.textContent = 'Search (' + selectedMinDiscount + '%+)';
-    }
-  }
-
-  kwInput.addEventListener('input', updateSearchUI);
-  updateSearchUI();
-
-  // Dynamic state updater for Subcategory and Category UI
-  function updateCategoryUI() {
-    updateSearchUI();
-    subcategoryButtons.forEach(function (btn) {
-      var isSelected = selectedCategories.some(function (item) {
-        return item.nodeId === btn.__nodeId;
-      });
-      if (isSelected) {
-        btn.style.background = '#eff6ff';
-        btn.style.borderColor = '#3b82f6';
-        btn.style.color = '#1d4ed8';
-        btn.style.fontWeight = '600';
-        btn.querySelector('.chk').innerHTML =
-          '<span style="display:inline-flex;align-items:center;justify-content:center;width:17px;height:17px;border-radius:4px;background:#2563eb;color:#fff;font-size:10.5px;font-weight:700;">✓</span>';
-      } else {
-        btn.style.background = '#ffffff';
-        btn.style.borderColor = '#e2e8f0';
-        btn.style.color = '#334155';
-        btn.style.fontWeight = '400';
-        btn.querySelector('.chk').innerHTML =
-          '<span style="display:inline-block;width:15px;height:15px;border-radius:4px;border:1.5px solid #cbd5e1;background:#fff;box-sizing:border-box;"></span>';
-      }
-    });
-
-    categoryCards.forEach(function (cardObj) {
-      var group = cardObj.catGroup;
-      var selectedInGroup = selectedCategories.filter(function (it) {
-        return it.parentCat === group.name;
-      }).length;
-      if (selectedInGroup > 0) {
-        cardObj.countBadge.style.display = 'inline-block';
-        cardObj.countBadge.textContent = selectedInGroup;
-        cardObj.header.style.color = '#1d4ed8';
-      } else {
-        cardObj.countBadge.style.display = 'none';
-        cardObj.header.style.color = '#1e293b';
-      }
-    });
-
-    selCount.textContent = selectedCategories.length + ' selected';
-    clearBtn.style.display = selectedCategories.length > 0 ? 'inline' : 'none';
-
-    if (selectedCategories.length === 0) {
-      fetchCatBtn.disabled = true;
-      fetchCatBtn.style.background = '#f1f5f9';
-      fetchCatBtn.style.borderColor = '#e2e8f0';
-      fetchCatBtn.style.color = '#94a3b8';
-      fetchCatBtn.style.cursor = 'not-allowed';
-      fetchCatBtn.style.boxShadow = 'none';
-      fetchCatBtn.textContent = 'Select subcategories to fetch';
-    } else {
-      fetchCatBtn.disabled = false;
-      fetchCatBtn.style.background = '#ffd814';
-      fetchCatBtn.style.borderColor = '#fcd200';
-      fetchCatBtn.style.color = '#0f1111';
-      fetchCatBtn.style.cursor = 'pointer';
-      fetchCatBtn.style.boxShadow = '0 2px 6px rgba(252,210,0,0.35)';
-      fetchCatBtn.textContent =
-        '🔥 Fetch ' +
-        selectedCategories.length +
-        ' Subcategories →';
-    }
-  }
-
-  clearBtn.onclick = function () {
-    selectedCategories = [];
-    updateCategoryUI();
-  };
-
-  // Populate UI with Categories & Subcategories
-  categoriesData.forEach(function (catGroup) {
-    var catCard = document.createElement('div');
-    catCard.style.cssText =
-      'display:flex;flex-direction:column;border:1px solid #e2e8f0;border-radius:8px;background:#fff;transition:border-color .15s;box-sizing:border-box;';
-
-    var catHeader = document.createElement('button');
-    catHeader.style.cssText =
-      'display:flex;align-items:center;justify-content:space-between;padding:10px 12px;background:#f8fafc;border:none;border-radius:7px;cursor:pointer;font-size:12.5px;font-weight:600;color:#1e293b;text-align:left;user-select:none;touch-action:manipulation;width:100%;box-sizing:border-box;transition:background .15s;';
-
-    var titleSpan = document.createElement('span');
-    titleSpan.style.cssText = 'display:flex;align-items:center;gap:6px;';
-    titleSpan.innerHTML =
-      '<span style="font-size:14px;">' +
-      (catGroup.icon || '📦') +
-      '</span><span>' +
-      catGroup.name +
-      '</span>';
-
-    var rightArea = document.createElement('div');
-    rightArea.style.cssText = 'display:flex;align-items:center;gap:6px;';
-
-    var countBadge = document.createElement('span');
-    countBadge.style.cssText =
-      'display:none;background:#2563eb;color:#fff;font-size:10.5px;font-weight:700;padding:1px 7px;border-radius:10px;line-height:1.3;';
-
-    var arrowSpan = document.createElement('span');
-    arrowSpan.style.cssText = 'color:#94a3b8;font-size:11px;font-weight:700;';
-    arrowSpan.textContent = '▸';
-
-    rightArea.appendChild(countBadge);
-    rightArea.appendChild(arrowSpan);
-    catHeader.appendChild(titleSpan);
-    catHeader.appendChild(rightArea);
-
-    var subsContainer = document.createElement('div');
-    subsContainer.style.cssText =
-      'display:none;flex-direction:column;gap:4px;padding:8px 10px 10px;background:#fcfcfd;border-top:1px solid #f1f5f9;border-bottom-left-radius:7px;border-bottom-right-radius:7px;box-sizing:border-box;';
-
-    var cardObj = {
-      card: catCard,
-      header: catHeader,
-      container: subsContainer,
-      arrow: arrowSpan,
-      countBadge: countBadge,
-      catGroup: catGroup
-    };
-    categoryCards.push(cardObj);
-
-    var catActionsRow = document.createElement('div');
-    catActionsRow.style.cssText =
-      'display:flex;justify-content:space-between;align-items:center;padding:4px 2px 6px;border-bottom:1px solid #f1f5f9;margin-bottom:4px;';
-    catActionsRow.innerHTML =
-      '<span style="font-size:11px;color:#64748b;font-weight:600;">' + catGroup.subs.length + ' Subcategories</span>' +
-      '<div style="display:flex;gap:8px;font-size:11px;">' +
-        '<button type="button" class="__azSelAll" style="background:none;border:none;color:#2563eb;font-weight:700;cursor:pointer;padding:0;">Select All</button>' +
-        '<span style="color:#cbd5e1">|</span>' +
-        '<button type="button" class="__azClearAll" style="background:none;border:none;color:#ef4444;font-weight:600;cursor:pointer;padding:0;">Clear</button>' +
-      '</div>';
-    subsContainer.appendChild(catActionsRow);
-
-    catActionsRow.querySelector('.__azSelAll').onclick = function () {
-      catGroup.subs.forEach(function (sub) {
-        var subName = sub[0];
-        var subNode = sub[1];
-        if (!selectedCategories.some(function (it) { return it.nodeId === subNode; })) {
-          selectedCategories.push({ name: subName, nodeId: subNode, parentCat: catGroup.name });
-        }
-      });
-      updateCategoryUI();
-    };
-
-    catActionsRow.querySelector('.__azClearAll').onclick = function () {
-      selectedCategories = selectedCategories.filter(function (it) {
-        return it.parentCat !== catGroup.name;
-      });
-      updateCategoryUI();
-    };
-
-    catHeader.onclick = function () {
-      var isOpen = subsContainer.style.display === 'flex';
-      if (isOpen) {
-        subsContainer.style.display = 'none';
-        arrowSpan.textContent = '▸';
-        catHeader.style.borderRadius = '7px';
-        catCard.style.borderColor = '#e2e8f0';
-      } else {
-        categoryCards.forEach(function (other) {
-          other.container.style.display = 'none';
-          other.arrow.textContent = '▸';
-          other.header.style.borderRadius = '7px';
-          other.card.style.borderColor = '#e2e8f0';
-        });
-        subsContainer.style.display = 'flex';
-        arrowSpan.textContent = '▾';
-        catHeader.style.borderRadius = '7px 7px 0 0';
-        catCard.style.borderColor = '#93c5fd';
-        setTimeout(function () {
-          catCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-        }, 50);
-      }
-    };
-
-    catGroup.subs.forEach(function (sub) {
-      var subName = sub[0];
-      var subNode = sub[1];
-      var btn = document.createElement('button');
-      btn.__nodeId = subNode;
-      btn.__catName = subName;
-      btn.__parentCat = catGroup.name;
-      btn.style.cssText =
-        'display:flex;align-items:center;justify-content:space-between;padding:8px 10px;border:1px solid #e2e8f0;border-radius:6px;background:#ffffff;text-align:left;font-size:12px;cursor:pointer;user-select:none;color:#334155;touch-action:manipulation;transition:all .12s ease;box-sizing:border-box;width:100%;';
-      btn.innerHTML =
-        '<span>' +
-        subName +
-        '</span><span class="chk" style="margin-left:6px;flex-shrink:0;"></span>';
-
-      btn.onclick = function () {
-        var idx = selectedCategories.findIndex(function (item) {
-          return item.nodeId === subNode;
-        });
-        if (idx >= 0) {
-          selectedCategories.splice(idx, 1);
-        } else {
-          selectedCategories.push({ name: subName, nodeId: subNode, parentCat: catGroup.name });
-        }
-        updateCategoryUI();
-      };
-
-      subcategoryButtons.push(btn);
-      subsContainer.appendChild(btn);
-    });
-
-    catCard.appendChild(catHeader);
-    catCard.appendChild(subsContainer);
-    list.appendChild(catCard);
-  });
-
-  function setAllControlsDisabled(disabled) {
-    globalBtn.disabled = disabled;
-    globalBtn.style.opacity = disabled ? '0.7' : '1';
-    globalBtn.style.cursor = disabled ? 'wait' : 'pointer';
-
-    kwBtn.disabled = disabled;
-    kwBtn.style.opacity = disabled ? '0.7' : (kwInput.value.trim() ? '1' : '0.5');
-    kwBtn.style.cursor = disabled ? 'wait' : (kwInput.value.trim() ? 'pointer' : 'not-allowed');
-    kwInput.disabled = disabled;
-
-    fetchCatBtn.disabled = disabled;
-    fetchCatBtn.style.opacity = disabled ? '0.7' : (selectedCategories.length ? '1' : '0.5');
-    fetchCatBtn.style.cursor = disabled ? 'wait' : (selectedCategories.length ? 'pointer' : 'not-allowed');
-
-    clearBtn.style.pointerEvents = disabled ? 'none' : 'auto';
-    clearBtn.style.opacity = disabled ? '0.5' : '1';
-
-    pillButtons.forEach(function (b) {
-      b.disabled = disabled;
-      b.style.opacity = disabled ? '0.6' : '1';
-    });
-
-    pricePillButtons.forEach(function (b) {
-      b.disabled = disabled;
-      b.style.opacity = disabled ? '0.6' : '1';
-    });
-
-    if (typeof quickKwButtons !== 'undefined' && Array.isArray(quickKwButtons)) {
-      quickKwButtons.forEach(function (btn) {
-        btn.disabled = disabled;
-        btn.style.opacity = disabled ? '0.5' : '1';
-        btn.style.cursor = disabled ? 'wait' : 'pointer';
-      });
-    }
-
-    subcategoryButtons.forEach(function (btn) {
-      btn.disabled = disabled;
-      btn.style.opacity = disabled ? '0.5' : '1';
-    });
-    categoryCards.forEach(function (cardObj) {
-      cardObj.header.disabled = disabled;
-    });
-  }
-
-  // 1. Global Store Fetch Handler (/s?i=amazontez with dynamic selected price brackets)
-  globalBtn.onclick = async function () {
-    var labels = selectedPriceFacets.map(function (f) {
-      for (var k = 0; k < priceRangeData.length; k++) {
-        if (priceRangeData[k].facet === f) return priceRangeData[k].label;
-      }
-      return f;
-    }).join(' & ');
-
-    var targetTab = createLoadingTab('Loading Deals: ' + labels + ' (' + selectedMinDiscount + '%+ Off)...');
-    setAllControlsDisabled(true);
+    if (!out.length) return;
+    out.sort(SORTS.score[1]);
+    const top = out.slice(0, 12);
+    const head = `<b>PriceDrop Hunter · ${esc(PLATFORM)}</b>\n${out.length} new deal${out.length > 1 ? 's' : ''}${out.length > top.length ? ', best ' + top.length + ' below' : ''}`;
     try {
-      var seenAsins = {};
-      var items = [];
-      var lastFetchError = '';
-
-      for (var bIdx = 0; bIdx < selectedPriceFacets.length; bIdx++) {
-        var facet = selectedPriceFacets[bIdx];
-        var facetLabel = '';
-        for (var k = 0; k < priceRangeData.length; k++) {
-          if (priceRangeData[k].facet === facet) {
-            facetLabel = priceRangeData[k].label;
-            break;
-          }
-        }
-
-        var MAX_PAGES_THIS_BRACKET = 10;
-        var page = 1;
-
-        while (page <= MAX_PAGES_THIS_BRACKET) {
-          globalBtn.textContent =
-            '(' + (bIdx + 1) + '/' + selectedPriceFacets.length + ') ' + facetLabel + ' P.' + page + ' (' + items.length + ' found)...';
-
-          var html = '';
-          try {
-            var r = await fetch(buildGlobalSearchUrl(selectedDiscountNode, page, facet), { credentials: 'include' });
-            if (r.ok) html = await r.text();
-            else lastFetchError = 'Amazon returned HTTP ' + r.status + ' for the search page.';
-          } catch (e) { lastFetchError = 'Search request failed: ' + (e && e.message ? e.message : e); }
-
-          if (!html) break;
-          var parsedPage = parseHtmlSearchPage(html);
-          if (parsedPage.error) { lastFetchError = parsedPage.error; break; }
-          if (parsedPage.totalCards === 0) break;
-
-          var addedOnPage = 0;
-          for (var j = 0; j < parsedPage.items.length; j++) {
-            var prod = parsedPage.items[j];
-            if (prod.d >= selectedMinDiscount && !seenAsins[prod.a]) {
-              seenAsins[prod.a] = 1;
-              items.push(prod);
-              addedOnPage++;
-            }
-          }
-
-          var doc = new DOMParser().parseFromString(html, 'text/html');
-          var nextLink = doc.querySelector('a[href*="page=' + (page + 1) + '"], .s-pagination-next:not(.s-pagination-disabled)');
-          var isLast = !nextLink || addedOnPage === 0;
-
-          if (isLast) break;
-
-          page++;
-          await sleep(250);
-        }
-        await sleep(200);
-      }
-
-      openResultsTab('Amazon Now (' + selectedMinDiscount + '%+ Off | ' + labels + ')', items, targetTab, lastFetchError);
-    } finally {
-      setAllControlsDisabled(false);
-      updateDiscountPillsUI();
-      updatePricePillsUI();
-      updateCategoryUI();
+      await tgSend(head + '\n\n' + top.map(tgLine).join('\n\n'));
+      top.forEach(p => { store.sent[p.id] = p.price; });
+      const ks = Object.keys(store.sent); if (ks.length > 4000) ks.slice(0, ks.length - 4000).forEach(k => delete store.sent[k]);
+      save(); toast(`Sent ${top.length} deal${top.length > 1 ? 's' : ''} to Telegram`);
+    } catch (e) { toast('Telegram: ' + e.message); }
+  }
+  const notifySoon = debounce(() => notify(), 4000);
+  async function tgTest() {
+    if (!tgReady()) { S.tgm = true; render(); toast('Paste your bot token and chat ID first'); return; }
+    try { await tgSend(`<b>PriceDrop Hunter</b> is connected for ${esc(PLATFORM)}.\nDeals from ${store.tg.minDisc}% off will arrive here.`); toast('Test message sent. Check Telegram.'); }
+    catch (e) { toast('Telegram: ' + e.message); }
+  }
+  // ───────────────────────── Events ─────────────────────────
+  const reFilter = debounce(() => { S.shown = 60; render(); }, 150);
+  root.addEventListener('input', e => {
+    const k = e.target.dataset && e.target.dataset.in; if (!k) return;
+    if (k === 'q') { S.q = e.target.value; reFilter(); return; }
+    if (P.locInput(k, e.target.value)) return;
+    if (k === 'tgToken') { tgToken = e.target.value.trim(); return; }
+    if (k === 'tgChat') { store.tg.chat = e.target.value.trim(); save(); return; }
+    if (k === 'depth' || k === 'maxPrice') {
+      if (e.target.validity?.valid === false) return;
+      store[k] = +e.target.value;
+      if (k === 'maxPrice') store.priceBand = '';
+      save();
     }
-  };
-
-  // 2. Keyword Search Fetch Handler (System A: /s?i=amazontez with keyword and discount filter)
-  async function handleKeywordSearch(kwOverride) {
-    var kw = typeof kwOverride === 'string' ? kwOverride.trim() : (kwInput.value || '').trim();
-    if (!kw) {
-      kwInput.focus();
+  });
+  root.addEventListener('change', e => {
+    const k = e.target.dataset && e.target.dataset.in; if (!k) return;
+    const v = e.target.type === 'checkbox' ? e.target.checked : e.target.value;
+    if (k === 'tgMin') {
+      if (!v || !e.target.validity.valid) { e.target.value = store.tg.minDisc; return; }
+      store.tg.minDisc = +v; save(); return;
+    }
+    if (k === 'tgOn' || k === 'tgDrops' || k === 'tgWatch') {
+      store.tg[{ tgOn: 'on', tgDrops: 'drops', tgWatch: 'watch' }[k]] = v; save(); render();
+      if (k === 'tgOn' && v && !tgReady()) toast('Add your bot token and chat ID too');
       return;
     }
-    kwInput.value = kw;
-
-    var targetTab = createLoadingTab('Searching: "' + kw + '"...');
-    setAllControlsDisabled(true);
-
-    try {
-      var seenAsins = {};
-      var items = [];
-      var lastFetchError = '';
-      var page = 1;
-      var MAX_PAGES = 15;
-      var BATCH_SIZE = 2;
-      var emptyStreak = 0;
-
-      // 1. Fetch unfiltered Page 1 to ensure all Page 1 items are captured
-      kwBtn.textContent = 'Scanning P1...';
-      var p1DealsCount = 0;
-      try {
-        var p1Html = await fetch(buildKeywordRawSearchUrl(kw, 1), {
-          credentials: 'include'
-        })
-          .then(function (r) {
-            return r.ok ? r.text() : '';
-          })
-          .catch(function () {
-            return '';
-          });
-
-        if (p1Html) {
-          var p1Parsed = parseHtmlSearchPage(p1Html);
-          if (p1Parsed.error) lastFetchError = p1Parsed.error;
-          for (var i = 0; i < p1Parsed.items.length; i++) {
-            var p1Prod = p1Parsed.items[i];
-            if (!seenAsins[p1Prod.a]) {
-              seenAsins[p1Prod.a] = 1;
-              items.push(p1Prod); // Always display all Page 1 products!
-            }
-            if (p1Prod.d >= selectedMinDiscount) {
-              p1DealsCount++;
-            }
-          }
-        }
-      } catch (e) {}
-
-      // 2. Fetch Page 2+ ONLY if Page 1 has at least 3 items with >= min discount
-      if (p1DealsCount >= 3) {
-        var page = 2;
-        while (page <= MAX_PAGES) {
-          var batchPages = [];
-          for (var b = 0; b < BATCH_SIZE && page + b <= MAX_PAGES; b++) {
-            batchPages.push(page + b);
-          }
-
-          kwBtn.textContent = 'P' + batchPages.join(', P') + ' (' + items.length + ')';
-
-          var results = await Promise.all(
-            batchPages.map(function (p) {
-              return fetch(buildKeywordSearchUrl(kw, selectedDiscountNode, p), {
-                credentials: 'include'
-              })
-                .then(function (r) {
-                  return r.ok ? r.text() : '';
-                })
-                .catch(function () {
-                  return '';
-                });
-            })
-          );
-
-          var stopLoop = false;
-          for (var i = 0; i < results.length; i++) {
-            var html = results[i];
-            if (!html) {
-              stopLoop = true;
-              break;
-            }
-            var parsedPage = parseHtmlSearchPage(html);
-            if (parsedPage.error) { if (!items.length) lastFetchError = parsedPage.error; stopLoop = true; break; }
-            if (parsedPage.totalCards === 0) {
-              stopLoop = true;
-              break;
-            }
-
-            var addedOnPage = 0;
-            for (var j = 0; j < parsedPage.items.length; j++) {
-              var prod = parsedPage.items[j];
-              if (prod.d >= selectedMinDiscount && !seenAsins[prod.a]) {
-                seenAsins[prod.a] = 1;
-                items.push(prod);
-                addedOnPage++;
-              }
-            }
-
-            if (addedOnPage === 0) {
-              emptyStreak++;
-              if (emptyStreak >= 2) {
-                stopLoop = true;
-                break;
-              }
-            } else {
-              emptyStreak = 0;
-            }
-          }
-
-          if (stopLoop) break;
-          page += batchPages.length;
-          await sleep(250);
-        }
-      }
-
-      openResultsTab('Search: "' + kw + '" (' + selectedMinDiscount + '%+ Off)', items, targetTab, lastFetchError);
-    } finally {
-      setAllControlsDisabled(false);
-      updateDiscountPillsUI();
-      updateSearchUI();
-      updateCategoryUI();
+    if (k === 'minDisc') {
+      if (!e.target.validity.valid) { e.target.value = store.minDisc; return; }
+      store.minDisc = +v; store.discountBands = []; save();
     }
+    if (k === 'minDisc' || k === 'maxPrice') { S.shown = 60; render(); return; }
+    if (k === 'stockOnly') { store.stockOnly = v; save(); }
+    else if (k === 'sort') { store.sort = v; save(); }
+    else if (k === 'favOnly') S.favOnly = v; else if (k === 'newOnly') S.newOnly = v;
+    else if (k === 'brand' || k === 'unitBase') S[k] = v;
+    else return;
+    S.shown = 60; render();
+  });
+  root.addEventListener('submit', e => {
+    if (!e.target.matches('.search')) return;
+    e.preventDefault();
+    const keyword = S.q.trim();
+    if (keyword) scan('top', keyword);
+  });
+  root.addEventListener('click', e => {
+    const el = e.target.closest('[data-act]'); if (!el) return;
+    const a = el.dataset.act, id = el.dataset.id;
+    store._cache = store._cache || {};
+    switch (a) {
+      case 'close': api.hide(); break;
+      case 'theme': store.theme = app.classList.contains('dark') ? 'light' : 'dark'; save(); render(); break;
+      case 'side':
+        sideOpen = !sideOpen; render();
+        root.querySelector(sideOpen ? 'aside [data-act=side]' : 'header [data-act=side]')?.focus();
+        break;
+      case 'panel': S.panel = !S.panel; render(); break;
+      case 'closepanel': S.panel = false; render(); break;
+      case 'grp': store.groups = store.groups.includes(id) ? store.groups.filter(x => x !== id) : store.groups.concat(id); save(); render(); break;
+      case 'all': store.groups = GROUPS.map(g => g.id); save(); render(); break;
+      case 'none': store.groups = []; save(); render(); break;
+      case 'top': sideOpen = false; scan('top'); break;
+      case 'scan': openPicker(); break;
+      case 'pstart': if (!store.groups.length) { toast('Pick at least one category'); break; } S.pick = false; render(); scan(); break;
+      case 'pclose': S.pick = false; render(); break;
+      case 'stop': S.ctl.stop = true; toast('Stopping…'); break;
+      case 'autoscroll': if (typeof autoScroll === 'function') autoScroll(); break;
+      case 'tgtest': tgTest(); break;
+      case 'bell': case 'tgopen': sideOpen = false; S.pick = false; S.tgm = true; render(); break;
+      case 'tgclose': S.tgm = false; render(); break;
+      case 'view': store.view = id; save(); render(); break;
+      case 'more': S.shown += 60; render(); break;
+      case 'fav':
+        if (store.favs.includes(id)) { store.favs = store.favs.filter(x => x !== id); delete store.favAt[id]; }
+        else { store.favs = store.favs.concat(id); const p = S.products.get(id); if (p) store.favAt[id] = p.price; }
+        save(); render(); break;
+      case 'preset': S.preset = S.preset === id ? '' : id; S.shown = 60; render(); break;
+      case 'category': S.cat = toggle(S.cat, id); S.shown = 60; render(); break;
+      case 'discount': store.discountBands = toggle(store.discountBands, id === '' ? '' : +id); store.minDisc = 0; S.shown = 60; save(); render(); break;
+      case 'priceband': store.priceBand = toggle(store.priceBand, id); store.maxPrice = 0; S.shown = 60; save(); render(); break;
+      case 'resetfilters':
+        S.q = S.cat = S.brand = S.unitBase = S.preset = '';
+        store.priceBand = '';
+        store.discountBands = [];
+        S.favOnly = S.newOnly = false; S.shown = 60;
+        store.minDisc = store.maxPrice = 0; store.stockOnly = defaults.stockOnly; save(); render();
+        break;
+      case 'tab': S.tab = id; S.shown = 60; render(); { const m = root.getElementById('main'); if (m) m.scrollTop = 0; } break;
+      case 'hide': store.hidden.push(id); save(); render(); toast('Hidden — undo via Tools › Unhide'); break;
+      case 'unhide': store.hidden = []; save(); render(); break;
+      case 'add': store.list[id] = (store.list[id] || 0) + 1; { const p = S.products.get(id); if (p) store._cache[id] = p; } save(); render(); break;
+      case 'inc': store.list[id]++; save(); render(); break;
+      case 'dec': if (--store.list[id] <= 0) delete store.list[id]; save(); render(); break;
+      case 'clearlist': store.list = {}; save(); render(); break;
+      case 'copylist': copy(listText() || 'Empty list', 'List copied'); break;
+      case 'openlinks': {
+        const ids = Object.keys(store.list);
+        const live = [], cached = [];
+        for (const id of ids) (S.products.has(id) ? live : cached).push(id);
+        [...live, ...cached].map(listProduct).filter(p => p && p.url).forEach(p => window.open(p.url, '_blank', 'noopener'));
+        break;
+      }
+      case 'copyall': copy(filtered().slice(0, 20).map(p => `${p.disc}% off · ${p.title} · ${$inr(p.price)} (MRP ${$inr(p.mrp)})${p.url ? '\n' + p.url : ''}`).join('\n'), 'Top 20 deals copied'); break;
+      case 'csv': {
+        const a2 = document.createElement('a'); a2.href = URL.createObjectURL(new Blob([toCSV(filtered())], { type: 'text/csv' })); a2.download = 'amazon-now-deals.csv'; a2.click(); toast('CSV downloaded'); break;
+      }
+      case 'json': {
+        const a2 = document.createElement('a'); a2.href = URL.createObjectURL(new Blob([JSON.stringify(filtered(), null, 2)], { type: 'application/json' })); a2.download = 'amazon-now-deals.json'; a2.click(); toast('JSON downloaded'); break;
+      }
+      case 'selftest': {
+        const r = selfTest();
+        toast(r.ok ? `Self-test passed · ${r.checks.length}/${r.checks.length} checks (parser, /s fallback, error messages, paging)` : 'Self-test FAILED: ' + r.checks.filter(c => !c.pass).map(c => c.name).join('; '));
+        break;
+      }
+    }
+  });
+  document.addEventListener('keydown', e => {
+    if (host.style.display === 'none') return;
+    const typing = root.activeElement && /INPUT|SELECT/.test(root.activeElement.tagName);
+    if (e.key === 'Escape' && (S.pick || S.tgm)) { S.pick = false; S.tgm = false; render(); }
+    else if (e.key === 'Escape') {
+      if (S.panel) { S.panel = false; render(); }
+      else if (sideOpen) { sideOpen = false; render(); root.querySelector('header [data-act=side]')?.focus(); }
+      else if (typing) root.activeElement.blur();
+      else api.hide();
+    }
+    else if (!typing && !e.metaKey && !e.ctrlKey) {
+      if (e.key === '/') { e.preventDefault(); const i = root.querySelector('[data-in=q]'); i && i.focus(); }
+      else if (e.key.toLowerCase() === 's') S.scanning ? (S.ctl.stop = true) : scan('top');
+    }
+    if (!typing || e.key === 'Escape') e.stopPropagation();
+  }, true);
+
+  // ───────────────────────── Public API ─────────────────────────
+  let prevOverflow = '';
+  // Floating button left on the store page while the panel is closed (drag it up or down).
+  const accent = (CSS.match(/--ac:(#[0-9a-f]{3,8})/i) || [])[1] || '#06734a';
+  const fab = document.createElement('div');
+  fab.style.cssText = 'all:initial;position:fixed;z-index:2147483646;right:14px;display:none';
+  const fabRoot = fab.attachShadow({ mode: 'open' });
+  fabRoot.innerHTML = `<style>
+.f{all:unset;box-sizing:border-box;cursor:pointer;display:flex;align-items:center;gap:9px;padding:7px 15px 7px 7px;border-radius:999px;background:${accent};color:#fff;font:800 15px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;box-shadow:0 8px 24px rgba(0,0,0,.28),0 0 0 2px rgba(255,255,255,.9);user-select:none;-webkit-user-select:none;touch-action:none;transition:transform .15s}
+.f:hover{transform:translateY(-2px)}.f.drag{cursor:grabbing;transform:scale(1.04)}
+.f:focus-visible{outline:2px solid white;outline-offset:2px}
+.mk{width:34px;height:34px;border-radius:50%;background:#ebf7ef;color:#06734a;display:grid;place-items:center}
+.n{background:#ebf7ef;color:#06734a;border-radius:99px;padding:3px 8px;font-size:12px}.n:empty{display:none}
+.x{all:unset;position:absolute;top:-7px;left:-7px;width:20px;height:20px;border-radius:50%;background:#111;color:#fff;display:grid;place-items:center;font:700 12px/1 sans-serif;cursor:pointer;opacity:.85}
+.x:hover{opacity:1}
+</style><div style="position:relative"><button class="f" title="Open PriceDrop Hunter · drag to move"><span class="mk"><svg viewBox="0 0 16 16" width="18" height="18"><path d="M8 2.5v8M4.5 7.2 8 11l3.5-3.8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 13.8h8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></span>Deals<span class="n"></span></button><button class="x" title="Hide this button on this page" aria-label="Hide">×</button></div>`;
+  const fabBtn = fabRoot.querySelector('.f');
+  const placeFab = () => { fab.style.bottom = Math.max(8, Math.min(window.innerHeight - 64, +store.fabY || 24)) + 'px'; };
+  let drag = null;
+  fabBtn.addEventListener('pointerdown', e => { drag = { y: e.clientY, b: parseFloat(fab.style.bottom) || 24, moved: false }; try { fabBtn.setPointerCapture(e.pointerId); } catch (err) { /* not supported */ } });
+  fabBtn.addEventListener('pointermove', e => {
+    if (!drag) return;
+    const dy = e.clientY - drag.y;
+    if (Math.abs(dy) > 5) { drag.moved = true; fabBtn.classList.add('drag'); }
+    if (drag.moved) { store.fabY = drag.b - dy; placeFab(); }
+  });
+  fabBtn.addEventListener('pointerup', () => {
+    const moved = drag && drag.moved; drag = null; fabBtn.classList.remove('drag');
+    if (moved) save(); else api.show();
+  });
+  fabBtn.addEventListener('click', e => { if (e.detail === 0) api.show(); });
+  fabRoot.querySelector('.x').addEventListener('click', () => { fab.remove(); });
+  function updateFab() {
+    const n = S.products.size ? filtered().length : 0;
+    fabRoot.querySelector('.n').textContent = n ? String(n) : '';
   }
-
-  kwBtn.onclick = function () { handleKeywordSearch(); };
-  kwInput.onkeydown = function (e) {
-    if (e.key === 'Enter') {
-      handleKeywordSearch();
-    }
+  const api = {
+    runSelfTest() { return selfTest(); },
+    show() { fab.style.display = 'none'; host.style.display = 'block'; prevOverflow = document.documentElement.style.overflow; document.documentElement.style.overflow = 'hidden'; render(); },
+    hide() { host.style.display = 'none'; document.documentElement.style.overflow = prevOverflow; updateFab(); placeFab(); fab.style.display = 'block'; },
+    toggle() { host.style.display === 'none' ? api.show() : api.hide(); }
   };
-
-  // 3. Category Fetch Handler
-  fetchCatBtn.onclick = async function () {
-    if (selectedCategories.length === 0) return;
-    if (!ensureBrandId()) return;
-
-    var catNames = selectedCategories
-      .map(function (item) {
-        return item.name;
-      })
-      .join(' & ');
-    var targetTab = createLoadingTab('Scanning ' + catNames + '...');
-    setAllControlsDisabled(true);
-
-    try {
-      var seenAsins = {};
-      var items = [];
-      var catNames = selectedCategories
-        .map(function (item) {
-          return item.name;
-        })
-        .join(' & ');
-
-      for (var cIdx = 0; cIdx < selectedCategories.length; cIdx++) {
-        var curCat = selectedCategories[cIdx];
-        fetchCatBtn.textContent =
-          '(' + (cIdx + 1) + '/' + selectedCategories.length + ') ' + curCat.name + ' P1 (' + items.length + ')';
-
-        // 1. Fetch Page 1 (offset 0)
-        var p1Json = null;
-        try {
-          var p1Res = await fetch(buildCategoryUrl(curCat.nodeId, 0), { credentials: 'include' });
-          if (p1Res.ok) p1Json = await p1Res.json();
-        } catch (e) {}
-
-        if (!p1Json || !p1Json.data) continue;
-
-        var p1Data = p1Json.data;
-        var p1Widgets = p1Data.widgets || [];
-        var p1DealsCount = 0;
-
-        for (var w = 0; w < p1Widgets.length; w++) {
-          var prods = (p1Widgets[w].data && p1Widgets[w].data.products) || [];
-          for (var p = 0; p < prods.length; p++) {
-            var prod = parseProduct(prods[p], curCat.name);
-            if (prod && prod.a) {
-              // Always display all Page 1 products!
-              if (!seenAsins[prod.a]) {
-                seenAsins[prod.a] = prod;
-                items.push(prod);
-              } else {
-                var existing = seenAsins[prod.a];
-                if (curCat.name && existing.c && existing.c.indexOf(curCat.name) === -1) {
-                  existing.c.push(curCat.name);
-                }
-              }
-              if (prod.d >= 50) {
-                p1DealsCount++;
-              }
-            }
-          }
-        }
-
-        var p1Meta = p1Data.metadata || {};
-        var hasMoreP1 = p1Meta.hasMoreWidgets !== false;
-
-        // 2. Fetch Page 2+ (offset 1+) ONLY if Page 1 has at least 3 items with >=50% off
-        if (p1DealsCount >= 3 && hasMoreP1) {
-          var offset = typeof p1Meta.nextOffset === 'number' && p1Meta.nextOffset > 0 ? p1Meta.nextOffset : 1;
-          var MAX_CAT_PAGES = 6;
-          var hasMore = true;
-
-          while (hasMore && offset < MAX_CAT_PAGES) {
-            fetchCatBtn.textContent =
-              '(' + (cIdx + 1) + '/' + selectedCategories.length + ') ' + curCat.name + ' P' + (offset + 1) + ' (' + items.length + ')';
-
-            var json = null;
-            try {
-              var res = await fetch(buildCategoryUrl(curCat.nodeId, offset), { credentials: 'include' });
-              if (res.ok) json = await res.json();
-            } catch (e) {}
-
-            if (!json || !json.data) break;
-
-            var data = json.data;
-            var widgets = data.widgets || [];
-            var prodsCount = 0;
-
-            for (var w = 0; w < widgets.length; w++) {
-              var prods = (widgets[w].data && widgets[w].data.products) || [];
-              for (var p = 0; p < prods.length; p++) {
-                var prod = parseProduct(prods[p], curCat.name);
-                if (prod && prod.a && prod.d >= 50) {
-                  if (!seenAsins[prod.a]) {
-                    seenAsins[prod.a] = prod;
-                    items.push(prod);
-                  } else {
-                    var existing = seenAsins[prod.a];
-                    if (curCat.name && existing.c && existing.c.indexOf(curCat.name) === -1) {
-                      existing.c.push(curCat.name);
-                    }
-                  }
-                  prodsCount++;
-                }
-              }
-            }
-
-            var meta = data.metadata || {};
-            if (meta.hasMoreWidgets === false || prodsCount === 0) break;
-
-            if (typeof meta.nextOffset === 'number' && meta.nextOffset > offset) {
-              offset = meta.nextOffset;
-            } else {
-              offset++;
-            }
-
-            await sleep(250);
-          }
-        }
-
-        await sleep(150);
-      }
-
-      openResultsTab(catNames + ' (' + selectedMinDiscount + '%+ Off)', items, targetTab);
-    } finally {
-      setAllControlsDisabled(false);
-      selectedCategories = [];
-      updateSearchUI();
-      updateCategoryUI();
-    }
-  };
-
-  root.appendChild(panel);
-  root.appendChild(fab);
-  document.body.appendChild(root);
-  window.__aznowFab = root;
+  window.__ANR__ = api;
+  document.body.appendChild(host);
+  document.body.appendChild(fab);
+  api.show();
+  if (typeof P !== 'undefined' && P.install && !OFFSITE) P.install(ingest);
 })();
