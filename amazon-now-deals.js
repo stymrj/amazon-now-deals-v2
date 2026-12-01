@@ -1,6 +1,8 @@
 /*!
  * PriceDrop Hunter for Amazon Now
  * Runs in your own browser session as a bookmarklet or userscript.
+ * Search pagination adapted from jairaj26/amazon-now-deals.
+ * Copyright (c) 2026 Jairaj Munirathnam; MIT License (see LICENSE).
  */
 (function () {
   'use strict';
@@ -32,6 +34,7 @@
   const KWG = (id, name, kws) => ({ id, name, subs: kws.map(k => [k, k[0].toUpperCase() + k.slice(1)]) });
 
   // ───────────────────────── Catalogue ─────────────────────────
+  const TEZ_SRS_NODE = '100147972031', HIGH_DISCOUNT_NODE = '27060457031';
   // Category nodes are the Nov 2026 tez/browse catalogue (98 browse aisles + keyword
   // groups below). Node IDs are Amazon Now browse nodes; only the Ice Cream Store
   // node uses the merch endpoint, the rest use category.
@@ -120,7 +123,10 @@
       try {
         const r = await W.fetch(url, { credentials: 'include' });
         if (r.status === 429 || r.status >= 500) {
-          if (a === 3) return pageResult([], false, classifyFetchError(r.status, ''));
+          if (a === 3) {
+            if (r.status === 429) ctl.limited = true;
+            return pageResult([], false, classifyFetchError(r.status, ''));
+          }
           await sleep((r.status === 429 || r.status === 503 ? 4000 : 2000) * (a + 1));
           continue;
         }
@@ -131,36 +137,42 @@
         }
         const data = await r.json();
         const items = extract(data, job.g.name + ' › ' + job.name);
-        const meta = data && data.data && data.data.metadata;
+        const meta = (data?.response || data)?.data?.metadata;
         const next = Number(meta?.nextOffset);
         const nextOffset = Number.isSafeInteger(next) && next > offset ? next : undefined;
-        const more = meta?.hasMoreWidgets ?? (nextOffset !== undefined || items.length >= 10);
-        // Fallback shape: tez JSON empty for a keyword search — retry once against
-        // the /s global search page and parse its cards instead of showing nothing.
+        const more = meta?.hasMoreWidgets ?? (nextOffset !== undefined || (job.kind === 'cat' ? items.length > 0 : items.length >= 10));
         if (job.kind === 'kw' && page === 1 && !items.length && !more) {
-          try {
-            const hr = await W.fetch('https://www.amazon.in/s?i=amazontez&k=' + encodeURIComponent(job.q) + '&s=pct-off-with-tax&dc', { credentials: 'include' });
-            if (hr.ok) {
-              const fb = extractFromSearchHtml(await hr.text(), job.g.name + ' › ' + job.name);
-              if (fb.items.length) return pageResult(fb.items, false);
-              if (fb.error) return pageResult([], false, fb.error);
-            }
-          } catch (e) { /* fallback is best-effort; keep the empty tez result */ }
+          const searchJob = { kind: 'top', q: job.q, name: job.g.name + ' › ' + job.name };
+          return Object.assign(await fetchSearchPage(searchJob, page, ctl, bid), { searchJob });
         }
         return Object.assign(pageResult(items, !!more), { nextOffset });
       } catch (e) { if (a < 3) await sleep(700 * (a + 1)); }
     }
     return pageResult([], false, 'Could not read deal data from Amazon. Check your connection and try again.');
   }
-  async function fetchSearchPage(job, page, ctl, bid) {
-    const node = '100147972031';
-    const scope = 'n:' + node + (job.high ? ',p_n_pct-off-with-tax:27060457031' : '');
-    const params = new URLSearchParams({ i: 'amazontez', srs: node, bbn: node, rh: scope, s: 'pct-off-with-tax', dc: '', page });
+  function buildSearchUrl(job, page, bid) {
+    const scope = 'n:' + TEZ_SRS_NODE + (job.high ? ',p_n_pct-off-with-tax:' + HIGH_DISCOUNT_NODE : '') + (job.price ? ',p_36:' + job.price : '');
+    const params = new URLSearchParams({ i: 'amazontez', srs: TEZ_SRS_NODE, bbn: TEZ_SRS_NODE, rh: scope, s: job.sort || 'pct-off-with-tax' });
     if (job.q) params.set('k', job.q);
     if (bid) params.set('almBrandId', bid);
+    return 'https://www.amazon.in/s?' + params + '&dc&page=' + page;
+  }
+  function hasNextSearchPage(doc, targetPage, totalCards) {
+    if (doc.querySelector('.s-pagination-next.s-pagination-disabled, [aria-disabled="true"].s-pagination-next, li.a-last.a-disabled')) return false;
+    for (const el of doc.querySelectorAll('span.s-pagination-item.s-pagination-disabled')) {
+      if (!el.classList.contains('s-pagination-previous') && !el.classList.contains('s-pagination-ellipsis')
+        && /\bnext\b/i.test(el.textContent + ' ' + (el.getAttribute('aria-label') || ''))) return false;
+    }
+    return !!doc.querySelector(
+      `.s-pagination-next:not(.s-pagination-disabled):not([aria-disabled="true"]), a[href*="page=${targetPage}&"], a[href$="page=${targetPage}"], `
+      + 'li.a-last:not(.a-disabled) a, .a-pagination .a-last:not(.a-disabled) a, div[widgetid="pagination-button"] li.a-last:not(.a-disabled) a, '
+      + `a[href*="ref=is_pp_${targetPage}"], a[href*="ref=sr_pg_${targetPage}"], a[aria-label*="Next" i]:not([aria-disabled="true"]), a.a-last:not(.a-disabled)`
+    ) || totalCards >= 12;
+  }
+  async function fetchSearchPage(job, page, ctl, bid) {
     for (let a = 0; a < 4 && !ctl.stop; a++) {
       try {
-        const r = await W.fetch('https://www.amazon.in/s?' + params, { credentials: 'include' });
+        const r = await W.fetch(buildSearchUrl(job, page, bid), { credentials: 'include' });
         if (r.status === 503 && /do not support your session or client/i.test(await r.text())) {
           return pageResult([], false, classifyFetchError(r.status, ''));
         }
@@ -168,19 +180,33 @@
           await sleep((r.status === 429 || r.status === 503 ? 4000 : 2000) * (a + 1));
           continue;
         }
-        if (!r.ok || r.status === 204) return pageResult([], false, classifyFetchError(r.status, ''));
+        if (!r.ok || r.status === 204) {
+          if (r.status === 429) ctl.limited = true;
+          return pageResult([], false, classifyFetchError(r.status, ''));
+        }
         const html = await r.text();
         const { items, error } = extractFromSearchHtml(html, job.name);
-        const desktopNext = /<a\b(?=[^>]*class="[^"]*\bs-pagination-next\b)(?![^>]*(?:s-pagination-disabled|aria-disabled="true"))[^>]*>/i;
-        const mobileNext = /<li\b(?=[^>]*class="[^"]*\ba-last\b)(?![^>]*a-disabled)[^>]*>\s*<a\b/i;
-        return pageResult(items, !error && (desktopNext.test(html) || mobileNext.test(html)), error);
+        if (error) return pageResult(items, false, error);
+        const doc = new DOMParser().parseFromString(html, 'text/html');
+        const searchCards = doc.querySelectorAll('div[data-asin]:not([data-asin=""])[data-component-type="s-search-result"]');
+        const cards = Array.from(searchCards.length ? searchCards : doc.querySelectorAll('div[data-asin]:not([data-asin=""])'), el => el.getAttribute('data-asin'));
+        return Object.assign(pageResult(items, hasNextSearchPage(doc, page + 1, cards.length)), { cards });
       } catch (e) { if (a < 3) await sleep(700 * (a + 1)); }
     }
     return pageResult([], false, 'Could not read deal data from Amazon. Check your connection and try again.');
   }
   const P = {
     key: 'anr_v1', hostRe: /(^|\.)amazon\.in$/,
-    defaults: { groups: ['staples', 'grocery', 'snacks'], brandId: '', depth: 2 },
+    defaults: { groups: ['staples', 'grocery', 'snacks'], brandId: '' },
+    searchJobs: q => [
+      { kind: 'top', name: 'Amazon Now', source: '70%+ search', high: true, q },
+      { kind: 'top', name: 'Amazon Now', source: 'Store-wide discount search', q },
+      q
+        ? { kind: 'top', name: 'Amazon Now', source: 'Keyword relevance search', q, sort: 'relevanceblender' }
+        : { kind: 'top', name: 'Amazon Now', source: '70%+ search under ₹50', high: true, price: '0-5000' }
+    ],
+    allAisles: () => P.jobs({ groups: GROUPS.map(g => g.id) }).filter(job => job.kind === 'cat'),
+    pace: job => sleep(job.kind === 'top' ? 400 + Math.floor(Math.random() * 450) : 250),
     jobs: st => {
       const jobs = [];
       for (const g of GROUPS) {
@@ -195,8 +221,6 @@
     locInput: (k, v) => { if (k === 'brandId') { store.brandId = v.trim().slice(0, 64); save(); return true; } return false; }
   };
   // ── Fallback: Amazon Now global search page (/s?i=amazontez) as HTML ──────────
-  // Second API shape. When the tez/browse JSON endpoint returns nothing for a keyword,
-  // fetchPage retries once against the /s search page and parses its product cards.
   // Selectors mirror the Nov 2026 audit: any div[data-asin] counts (Amazon sometimes
   // drops data-component-type), sponsored cards are skipped, prices come from
   // data-csa-c-price-to-pay / strike-through with .a-offscreen fallbacks.
@@ -209,13 +233,13 @@
     const num = t => { if (t == null) return 0; const m = String(t).replace(/,/g, '').match(/\d+(\.\d+)?/); return m ? +m[0] : 0; };
     const out = [], seen = new Set();
     const source = String(html || '');
-    const parts = source.split(/(<div\b[^>]*\bdata-asin="([A-Za-z0-9]{10})"[^>]*>)/);
+    const parts = source.split(/(<div\b[^>]*\bdata-asin=["']([A-Za-z0-9]{10})["'][^>]*>)/i);
     for (let i = 1; i < parts.length; i += 3) {
       const [opening, asin, seg] = parts.slice(i, i + 3);
       if (seen.has(asin)) continue;
       if (/puis-sponsored-label-text|sp-sponsored-result/.test(opening + seg.slice(0, 6000))) continue;
-      const tm = seg.match(/<h2\b[^>]*>([\s\S]{1,1200}?)<\/h2>/i);
-      const title = tm ? dec(tm[1].replace(/<[^>]*>/g, '')) : '';
+      const tm = seg.match(/<h2\b[^>]*>([\s\S]*?)<\/h2>/i) || seg.match(/<([\w-]+)\b[^>]*\bdata-cy=["']title-recipe["'][^>]*>([\s\S]*?)<\/\1>/i);
+      const title = tm ? dec(tm.at(-1).replace(/<[^>]*>/g, '')) : '';
       if (!title) continue;
       let sell = num((seg.match(/data-csa-c-price-to-pay="([^"]+)"/) || [])[1]);
       let mrp = num((seg.match(/data-csa-c-strike-through-price="([^"]+)"/) || [])[1]);
@@ -276,7 +300,7 @@
 
   const KEY = P.key;
   const defaults = Object.assign({
-    theme: 'auto', view: 'grid', sort: 'disc', minDisc: 30, discountBands: [], maxPrice: 0, priceBand: '', depth: 3,
+    theme: 'auto', view: 'grid', sort: 'disc', minDisc: 0, discountBands: [], maxPrice: 0, priceBand: '',
     stockOnly: true, favs: [], hidden: [], list: {}, prices: {}, lastScan: 0
   }, P.defaults);
   let store;
@@ -286,7 +310,7 @@
   if (!store.groups.length) store.groups = defaults.groups.slice();
   delete store.auto; // every scan is started by hand
   // v3: Hunter scans every category by itself and leads with the biggest discounts.
-  if (store.v !== 3) { store.groups = GROUPS.map(g => g.id); store.sort = 'disc'; store.depth = (typeof P !== 'undefined' && P.defaults && P.defaults.depth) || 2; store.v = 3; save(); }
+  if (store.v !== 3) { store.groups = GROUPS.map(g => g.id); store.sort = 'disc'; store.v = 3; save(); }
 
   // ───────────────────────── State ─────────────────────────
   const S = { products: new Map(), scanning: false, done: 0, total: 0, errors: 0, ctl: { stop: false },
@@ -298,42 +322,67 @@
     if (OFFSITE) { toast('Open ' + PLATFORM + ' to fetch live deals.'); return; }
     if (typeof captureUI === 'function') { autoScroll(); return; }
     const top = mode === 'top';
-    const jobs = top ? [true, false].map(high => ({ kind: 'top', name: 'Amazon Now', q: keyword, high })) : P.jobs(store);
+    const jobs = top ? [...P.searchJobs(keyword), ...(keyword ? [] : P.allAisles())] : P.jobs(store);
     if (!jobs.length) { toast('Pick at least one category'); return; }
     S.scanning = true; S.ctl = { stop: false }; S.done = 0; S.errors = 0; S.fetched = 0; S.fetchErrors.clear(); S.total = jobs.length; S.startedAt = Date.now();
     S.products.clear(); S.shown = 60; S.scanMode = mode;
     S.searchTerm = keyword;
     if (top) { S.tab = 'best'; S.cat = ''; S.q = ''; S.pick = false; }
+    const ctl = S.ctl, queue = jobs.map(job => ({
+      job, name: job.source || job.g.name + ' › ' + (job.name || job.q),
+      pages: 0, parsed: 0, kept: 0, stop: ''
+    }));
+    S.scanDetails = queue;
     render();
-    const ctl = S.ctl, queue = jobs.slice();
-    const runJob = async job => {
+    const runJob = async detail => {
+      let { job } = detail;
       const seen = new Set();
+      let emptyWithoutCursor = false;
       try {
         let offset = 0;
-        for (let page = 1; page <= (top ? 15 : store.depth) && !ctl.stop; page++) {
+        for (let page = 1; !ctl.stop && !ctl.limited; page++) {
           const items = await P.fetchPage(job, page, ctl, offset);
           if (ctl.stop) break;
-          S.fetched += items.length;
+          if (items.searchJob) job = items.searchJob;
           if (items.error) {
             S.errors++;
             S.fetchErrors.set(items.error, (S.fetchErrors.get(items.error) || 0) + 1);
+            detail.stop = ctl.limited ? 'Rate limited' : 'Fetch error';
+            break;
           }
-          const fresh = ingest(items);
+          detail.pages++;
+          detail.parsed += items.length;
+          S.fetched += items.length;
+          detail.kept += ingest(items);
           scheduleRender();
-          if (items.more === false || (!fresh && items.more !== true)) break;
-          if (top) {
-            if (items.length && items.every(p => seen.has(p.id))) break;
-            for (const p of items) seen.add(p.id);
+          if (!items.more) { detail.stop = 'No next page'; break; }
+          const ids = items.cards || items.map(p => p.id);
+          if (ids.length && items.nextOffset === undefined) {
+            const fingerprint = [...new Set(ids)].sort().join(',');
+            if (seen.has(fingerprint)) { detail.stop = 'Repeated page'; break; }
+            seen.add(fingerprint);
           }
+          const empty = !ids.length && items.nextOffset === undefined;
+          if (empty && emptyWithoutCursor) { detail.stop = 'Repeated empty page without cursor'; break; }
+          emptyWithoutCursor = empty;
           offset = items.nextOffset ?? offset + (job.kind === 'cat' ? 1 : 10);
+          if (!ctl.limited) await P.pace(job);
         }
-      } catch (e) { if (!ctl.stop) S.errors++; }
+      } catch (e) { if (!ctl.stop) { S.errors++; detail.stop = 'Fetch error'; } }
       S.done++; scheduleRender();
     };
-    // The first request finds the right data centre; then the workers run in parallel.
-    if (queue.length) await runJob(queue.shift());
-    const worker = async () => { while (queue.length && !ctl.stop) await runJob(queue.shift()); };
-    await Promise.all(Array.from({ length: (typeof P !== 'undefined' && P.workers) || 4 }, worker));
+    let nextJob = 0;
+    const worker = async () => {
+      while (nextJob < queue.length && !ctl.stop && !ctl.limited) {
+        const detail = queue[nextJob++];
+        await runJob(detail);
+        if (nextJob < queue.length && detail.pages && !ctl.stop && !ctl.limited) await P.pace(detail.job);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(2, queue.length) }, worker));
+    for (const detail of queue) {
+      if (!detail.stop) detail.stop = ctl.stop ? 'Stopped by you' : 'Rate limit stopped scan';
+    }
     if (rq) { clearTimeout(rq); rq = 0; }
     S.scanning = false; S.tried = true;
     recordPrices();
@@ -626,6 +675,12 @@ kbd{border:1px solid var(--bd);border-radius:5px;padding:0 5px;font-size:11px;fo
 .scan-actions .btn{width:auto;padding:0 14px;height:40px}
 .scan-help{margin-top:16px;color:var(--mt);font-size:12px}
 .scan-help summary{cursor:pointer;padding:5px 0}
+.scan-details{margin:0 0 14px;padding:8px 12px;background:var(--sf);border:1px solid var(--bd);border-radius:10px;font-size:12px}
+.scan-details summary{cursor:pointer;font-weight:700}
+.scan-table{max-height:270px;overflow:auto;margin-top:8px}
+.scan-table table{width:100%;border-collapse:collapse;text-align:left}
+.scan-table th,.scan-table td{padding:5px 8px;border-bottom:1px solid var(--bd)}
+.scan-details .note{margin-top:6px}
 .ck{display:flex;gap:12px;padding:10px 0;border-top:1px solid var(--bd)}
 .ck>span{width:26px;height:26px;border-radius:8px;display:grid;place-items:center;flex:none}
 .ck.ok>span{background:color-mix(in srgb,var(--ok) 16%,var(--sf));color:var(--ok)}
@@ -696,15 +751,14 @@ kbd{border:1px solid var(--bd);border-radius:5px;padding:0 5px;font-size:11px;fo
   <p class="note" style="margin-top:6px">Category scans check the aisles you choose.</p></div>
  ${S.scanning ? `<button class="btn stop" data-act="stop">${ic('stop')}Stop scan</button>` : `<button class="btn" data-act="scan">${ic('scan')}Scan categories</button>`}`;
   }
-  // Asked before every scan: which categories, and how deep.
+  // Asked before a category scan: which categories.
   function pickerUI() {
     const n = store.groups.length;
     return `<div class="scrim" data-act="pclose" style="z-index:6"></div><div class="picker" role="dialog" aria-label="Choose what to scan">
  <div class="ph"><div><b>What should Hunter scan?</b><small>${esc(PLATFORM)} · pick one or more categories</small></div><button class="ib soft" data-act="pclose" title="Close">${ic('x')}</button></div>
  <div class="pb"><div class="chips">${GROUPS.map(groupChip).join('')}</div>
   <div class="row" style="margin-top:12px;justify-content:flex-start;gap:6px"><button class="chip" data-act="all">Select all</button><button class="chip" data-act="none">Clear</button></div>
-  <label class="row" style="margin-top:16px"><span>Pages per category</span><select data-in="depth">${[1, 2, 3, 4, 5].map(n => `<option${store.depth === n ? ' selected' : ''}>${n}</option>`).join('')}</select></label>
-  <p class="note" style="margin-top:4px">More pages find more deals but take longer.</p></div>
+  <p class="note" style="margin-top:4px">Scans follow the available pages for each selected aisle.</p></div>
  <div class="pf"><button class="btn ghost" data-act="pclose">Cancel</button><button class="btn" data-act="pstart" ${n ? '' : 'disabled'}>${ic('scan')}Scan ${n} ${n === 1 ? 'category' : 'categories'}</button></div></div>`;
   }
   function openPicker() {
@@ -767,8 +821,16 @@ kbd{border:1px solid var(--bd);border-radius:5px;padding:0 5px;font-size:11px;fo
   }
   function scanStatus() {
     const reasons = [...S.fetchErrors].map(([reason, count]) => esc(reason) + (count > 1 ? ` (×${count})` : ''));
-    const result = S.products.size ? S.scanMode === 'top' ? '; some search results could not be loaded.' : `; ${S.errors} ${S.errors === 1 ? 'category failed' : 'categories failed'}.` : '.';
+    const result = S.products.size ? S.scanMode === 'top' ? '; some sources could not be loaded.' : `; ${S.errors} ${S.errors === 1 ? 'category failed' : 'categories failed'}.` : '.';
     return `<p class="note" style="background:var(--bg);border:1px solid var(--bd);border-radius:12px;padding:12px 14px;margin-bottom:14px">Last scan fetched <b>${S.fetched} product${S.fetched === 1 ? '' : 's'}</b>${result}${reasons.length ? `<br><b>Fetch problem${reasons.length === 1 ? '' : 's'}:</b><br>${reasons.join('<br>')}` : '<br>Amazon returned no products. Check your Amazon Now delivery address, or try the other scan mode.'}</p>`;
+  }
+  function scanDetails() {
+    if (!S.scanDetails?.length) return '';
+    const pages = S.scanDetails.reduce((sum, source) => sum + source.pages, 0);
+    const rows = S.scanDetails.map(source => `<tr><td>${esc(source.name)}</td><td>${source.pages}</td><td>${source.parsed}</td><td>${source.kept}</td><td>${esc(source.stop || 'In progress / queued')}</td></tr>`).join('');
+    return `<details class="scan-details"><summary>Scan details · ${pages} pages · ${S.fetched} parsed · ${S.products.size} kept</summary>
+ <div class="scan-table"><table><thead><tr><th>Source</th><th>Pages</th><th>Parsed</th><th>Kept</th><th>Stop reason</th></tr></thead><tbody>${rows}</tbody></table></div>
+ <p class="note">Kept counts new unique products before filters. A deal listed by multiple sources is counted only once.</p></details>`;
   }
   function checklist() {
     const capture = typeof captureUI === 'function';
@@ -780,7 +842,7 @@ kbd{border:1px solid var(--bd);border-radius:5px;padding:0 5px;font-size:11px;fo
       [tgReady() ? true : null, 'Telegram connected', 'Optional. Press Telegram in the top bar to connect your bot.']
     ];
     return `<div class="check"><span class="eyebrow">Amazon Now</span><h3>Find the biggest discounts</h3>
- ${S.tried ? scanStatus() : '<p class="note">Search Amazon Now across the store, or scan only the categories you choose.</p>'}
+ ${S.tried ? scanStatus() + scanDetails() : '<p class="note">Top discounts searches Amazon Now and scans every aisle. You can also scan only the categories you choose.</p>'}
  <div class="scan-actions"><button class="btn" data-act="${capture ? 'scan' : 'top'}">${ic('scan')}${capture ? 'Auto-scroll page' : 'Fetch top discounts'}</button>${capture ? '' : '<button class="btn ghost" data-act="scan">Scan categories</button>'}</div>
  <details class="scan-help"><summary>Delivery setup &amp; help</summary>${rows.map(([ok, t, hint]) => `<div class="ck ${ok ? 'ok' : ok === false ? 'no' : 'q'}"><span>${ic(ok ? 'check' : ok === false ? 'x' : 'info', 15)}</span><div><b>${t}</b>${!ok && hint ? `<p>${hint}</p>` : ''}</div></div>`).join('')}</details></div>`;
   }
@@ -840,7 +902,7 @@ kbd{border:1px solid var(--bd);border-radius:5px;padding:0 5px;font-size:11px;fo
     if (!S.products.size && !S.scanning) return `<main id="main">${checklist()}</main>`;
     const list = filtered();
     const tabs = [['best', 'Best deals'], ['all', 'All deals'], ['saved', 'Saved' + (store.favs.length ? ' · ' + store.favs.length : '')]];
-    const head = `<div class="pagehead"><div><span class="eyebrow">Amazon Now</span><h1>${S.searchTerm ? 'Deals for “' + esc(S.searchTerm) + '”' : 'Deal finder'}</h1></div><span class="count">${list.length} of ${S.products.size} deals</span></div>
+    const head = `<div class="pagehead"><div><span class="eyebrow">Amazon Now</span><h1>${S.searchTerm ? 'Deals for “' + esc(S.searchTerm) + '”' : 'Deal finder'}</h1></div><span class="count">${list.length} of ${S.products.size} deals${list.length < S.products.size ? ' shown by filters' : ''}</span></div>
  <div class="tabs" role="group" aria-label="Deal view">${tabs.map(([k, l]) => `<button class="${S.tab === k ? 'on' : ''}" aria-pressed="${S.tab === k}" data-act="tab" data-id="${k}">${l}</button>`).join('')}${S.scanning ? `<span class="live">${ic('scan', 14)}${S.scanMode === 'top' ? 'Fetching top discounts…' : `Scanning ${S.done}/${S.total}`}</span>` : ''}</div>`;
     let body;
     if (S.tab === 'best') {
@@ -851,7 +913,7 @@ kbd{border:1px solid var(--bd);border-radius:5px;padding:0 5px;font-size:11px;fo
       body = list.length ? dealGrid(list, store.view)
         : `<div class="empty"><span class="ei">${ic(noSaves ? 'heart' : 'tag', 26)}</span><b>${noSaves ? 'Nothing saved yet' : 'No matching deals'}</b>${noSaves ? 'Tap the heart on any deal to keep an eye on it.' : 'Try another price band or reset your filters.'}</div>`;
     }
-    return `<main id="main"><div class="workspace">${head}${refinementUI()}${!S.scanning && S.fetchErrors.size ? scanStatus() : ''}${body}</div></main>`;
+    return `<main id="main"><div class="workspace">${head}${refinementUI()}${!S.scanning && S.fetchErrors.size ? scanStatus() : ''}${scanDetails()}${body}</div></main>`;
   }
   function drawer() {
     const items = Object.entries(store.list).map(([id, q]) => [listProduct(id), q]).filter(x => x[0]);
@@ -866,6 +928,7 @@ kbd{border:1px solid var(--bd);border-radius:5px;padding:0 5px;font-size:11px;fo
     const keepScroll = (root.getElementById('main') || {}).scrollTop || 0;
     const sideScroll = (root.querySelector('aside') || {}).scrollTop || 0;
     const openMenu = root.querySelector('.facetmenu[open]');
+    const openDetails = !!root.querySelector('.scan-details[open]');
     const menuScroll = openMenu?.querySelector('.options').scrollTop;
     const focused = root.activeElement?.dataset;
     const count = Object.values(store.list).reduce((a, b) => a + b, 0);
@@ -886,6 +949,10 @@ kbd{border:1px solid var(--bd);border-radius:5px;padding:0 5px;font-size:11px;fo
     const a = root.querySelector('aside'); if (a) a.scrollTop = sideScroll;
     const menu = openMenu && root.getElementById(openMenu.id);
     if (menu) { menu.open = true; menu.querySelector('.options').scrollTop = menuScroll; }
+    if (openDetails) {
+      const details = root.querySelector('.scan-details');
+      if (details) details.open = true;
+    }
     if (focused?.in === 'q') { const i = root.querySelector('[data-in=q]'); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }
     else if (focused) {
       const controls = root.querySelectorAll('.refine [data-act],.refine [data-in],.refine [data-menu],.tabs [data-act],aside [data-in]');
@@ -993,7 +1060,7 @@ kbd{border:1px solid var(--bd);border-radius:5px;padding:0 5px;font-size:11px;fo
     if (P.locInput(k, e.target.value)) return;
     if (k === 'tgToken') { tgToken = e.target.value.trim(); return; }
     if (k === 'tgChat') { store.tg.chat = e.target.value.trim(); save(); return; }
-    if (k === 'depth' || k === 'maxPrice') {
+    if (k === 'maxPrice') {
       if (e.target.validity?.valid === false) return;
       store[k] = +e.target.value;
       if (k === 'maxPrice') store.priceBand = '';

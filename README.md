@@ -6,7 +6,8 @@ A lightweight, powerful browser bookmarklet that extracts and displays top deals
 
 ## ✨ Features
 
-- **Top discounts**: Searches the Amazon Now 70%+ discount refiner first, then the broader catalog without a price ceiling. Results are ranked by discount and deduplicated across pages.
+- **Top discounts**: Searches the Amazon Now 70%+ refiner, includes the reference tool's under-₹50 search, and scans the uncapped store search and every aisle. It follows Amazon's pages until the source ends, repeats, or returns an error. Results are ranked by discount and deduplicated across sources.
+- **Scan details**: Expand the line above the cards for page counts, parsed and unique product counts, and each source's stop reason. If filters hide products, use **Reset filters**. Use **Show more** to see the next group of cards.
 - **Keyword and category scans**: Submit a keyword to fetch results from Amazon Now, or scan the categories you select.
 - **Multi-select filters**: Combine discount bands, price bands and available categories. Filter the current results by title or brand as you type.
 - **Compact, responsive deals grid**: Green discount badges, live counts, alternate sorting in **All deals**, and links to each product.
